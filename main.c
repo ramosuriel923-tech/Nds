@@ -225,12 +225,70 @@ static void ending(int r) {
     say("", "Fin del demo. Pulsa A para jugar de nuevo.");
 }
 
+// ---------------------------------------------------------------------
+// Fondo del bar (arte original dibujado con codigo, imagen de 8 bits)
+// ---------------------------------------------------------------------
+static u8 scene[256 * 192];
+
+static void rect(int x, int y, int w, int h, u8 c) {
+    for (int j = y; j < y + h && j < 192; j++)
+        for (int i = x; i < x + w && i < 256; i++)
+            scene[j * 256 + i] = c;
+}
+
+static void build_bar_background(void) {
+    // Paleta (el indice 255 lo usa la consola para el texto: no tocar)
+    BG_PALETTE[1]  = RGB15(6, 2, 10);    // pared oscura
+    BG_PALETTE[2]  = RGB15(9, 3, 12);    // pared clara
+    BG_PALETTE[3]  = RGB15(14, 9, 4);    // estante
+    BG_PALETTE[4]  = RGB15(31, 10, 10);  // botella roja
+    BG_PALETTE[5]  = RGB15(10, 26, 12);  // botella verde
+    BG_PALETTE[6]  = RGB15(12, 16, 31);  // botella azul
+    BG_PALETTE[7]  = RGB15(31, 26, 8);   // botella ambar
+    BG_PALETTE[8]  = RGB15(10, 5, 3);    // barra
+    BG_PALETTE[9]  = RGB15(16, 9, 5);    // borde de la barra
+    BG_PALETTE[10] = RGB15(31, 24, 10);  // luz de lampara
+    BG_PALETTE[11] = RGB15(1, 0, 3);     // caja de dialogo
+    BG_PALETTE[12] = RGB15(24, 4, 8);    // borde rojo
+
+    // Caja de dialogo (parte alta de la pantalla)
+    rect(0, 0, 256, 80, 11);
+    rect(0, 80, 256, 2, 12);
+
+    // Pared
+    rect(0, 82, 256, 28, 1);
+    rect(0, 110, 256, 40, 2);
+
+    // Estantes y botellas
+    rect(0, 118, 256, 4, 3);
+    rect(0, 142, 256, 4, 3);
+    for (int k = 0; k < 8; k++) {
+        int x = 20 + k * 28;
+        rect(x, 104, 8, 14, (u8)(4 + (k % 4)));
+        rect(x + 3, 98, 2, 6, (u8)(4 + (k % 4)));
+        rect(x + 10, 128, 8, 14, (u8)(4 + ((k + 2) % 4)));
+        rect(x + 13, 122, 2, 6, (u8)(4 + ((k + 2) % 4)));
+    }
+
+    // Lampara colgante
+    rect(126, 84, 2, 10, 3);
+    rect(118, 94, 18, 6, 10);
+
+    // Barra
+    rect(0, 156, 256, 36, 8);
+    rect(0, 154, 256, 4, 9);
+
+    dmaCopy(scene, bgGetGfxPtr(bgInit(3, BgType_Bmp8, BgSize_B8_256x256, 2, 0)),
+            sizeof(scene));
+}
+
 int main(void) {
-    videoSetMode(MODE_0_2D);
+    videoSetMode(MODE_5_2D);
     videoSetModeSub(MODE_0_2D);
     vramSetBankA(VRAM_A_MAIN_BG);
     vramSetBankC(VRAM_C_SUB_BG);
-    consoleInit(&top,    0, BgType_Text4bpp, BgSize_T_256x256, 31, 0, true,  true);
+    consoleInit(&top,    0, BgType_Text4bpp, BgSize_T_256x256, 1, 1, true,  true);
+    build_bar_background();
     consoleInit(&bottom, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0, false, true);
 
     srand(time(NULL));
