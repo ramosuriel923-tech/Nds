@@ -580,6 +580,7 @@ static void title_top(void) {
     iprintf("\x1b[4;9HR E F L U J O");
     iprintf("\x1b[6;5HRuleta rusa en el infierno");
     iprintf("\x1b[8;9HFinales: %d/%d", endings_seen(), N_ENDINGS);
+    iprintf("\x1b[10;6HSELECT: sonido %s", audio_on ? "SI" : "NO");
 }
 
 static void ui_menu(int sel) {
@@ -803,6 +804,7 @@ static int menu_screen(void) {
         if (k & KEY_LEFT)  { sel = (sel + 3) % 4; dirty = 1; }
         if (k & KEY_RIGHT) { sel = (sel + 1) % 4; dirty = 1; }
         if (k & KEY_A) act = sel;
+        if (k & KEY_SELECT) { if (audio_on) audio_disable(); else audio_enable(); redo = 1; }
         if (k & KEY_TOUCH) {
             touchPosition t;
             touchRead(&t);
@@ -1295,8 +1297,7 @@ int main(void) {
     load_sub_background();
     sprites_init();
 
-    audio_init();
-    music_play(MUS_BAR);
+    music_play(MUS_BAR);   // solo apunta la cancion; el audio arranca apagado (SELECT en el menu)
     fat_ok = fatInitDefault();
     load_save();
     srand(time(NULL));
