@@ -11,6 +11,14 @@
 #include <string.h>
 #include <time.h>
 
+// BlocksDS (picolibc) no trae iprintf/siprintf: usamos las normales
+#ifndef iprintf
+#define iprintf printf
+#endif
+#ifndef siprintf
+#define siprintf sprintf
+#endif
+
 #define GLASSES 6
 #define MAX_DRUNK 6
 
