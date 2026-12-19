@@ -8,19 +8,27 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container: skylyrac/blocksds:slim-latest
-    env:
-      BLOCKSDS: /opt/blocksds/core
     steps:
       - uses: actions/checkout@v4
 
       - name: Compilar con BlocksDS
         run: |
-          ls "$BLOCKSDS/sys/default_makefiles"
-          D=$(ls -d "$BLOCKSDS"/sys/default_makefiles/rom_arm9* | grep -v arm7 | head -n 1)
+          echo "BLOCKSDS del entorno: $BLOCKSDS"
+          ls /opt/blocksds || true
+          find / -type d -name 'rom_arm9*' 2>/dev/null | head -n 20
+          D=$(find / -type d -name 'rom_arm9*' 2>/dev/null | grep default_makefiles | grep -v arm7 | head -n 1)
+          if [ -z "$D" ]; then
+            echo "No encontre la carpeta rom_arm9 en default_makefiles"
+            find / -type d -name 'default_makefiles' 2>/dev/null
+            exit 1
+          fi
           echo "Usando: $D"
+          B=$(dirname "$(dirname "$(dirname "$D")")")
+          echo "BlocksDS en: $B"
           mkdir -p source
           cp main.c source/main.c
-          printf 'BLOCKSDS ?= /opt/blocksds/core\nNAME := reflujo\ninclude %s/Makefile\n' "$D" > Makefile.blocksds
+          printf 'BLOCKSDS := %s\nNAME := reflujo\ninclude %s/Makefile\n' "$B" "$D" > Makefile.blocksds
+          cat Makefile.blocksds
           make -f Makefile.blocksds
 
       - name: Subir .nds
