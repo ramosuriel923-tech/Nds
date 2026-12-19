@@ -15,14 +15,12 @@ jobs:
 
       - name: Compilar con BlocksDS
         run: |
+          ls "$BLOCKSDS/sys/default_makefiles"
+          D=$(ls -d "$BLOCKSDS"/sys/default_makefiles/rom_arm9* | grep -v arm7 | head -n 1)
+          echo "Usando: $D"
           mkdir -p source
           cp main.c source/main.c
-          cat > Makefile.blocksds <<'EOF'
-          BLOCKSDS ?= /opt/blocksds/core
-          NAME := reflujo
-          include $(BLOCKSDS)/sys/default_makefiles/rom_arm9only/Makefile
-          EOF
-          sed -i 's/^          //' Makefile.blocksds
+          printf 'BLOCKSDS ?= /opt/blocksds/core\nNAME := reflujo\ninclude %s/Makefile\n' "$D" > Makefile.blocksds
           make -f Makefile.blocksds
 
       - name: Subir .nds
