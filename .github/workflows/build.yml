@@ -14,8 +14,29 @@ jobs:
       - name: Compilar con BlocksDS
         run: |
           mkdir -p source
-          cp main.c source/main.c
-          printf 'BLOCKSDS := %s\nNAME := reflujo\ninclude %s/sys/default_makefiles/rom_arm9/Makefile\n' "$BLOCKSDS" "$BLOCKSDS" > Makefile.blocksds
+          cp main.c *.h source/
+          MK="$BLOCKSDS/sys/default_makefiles/rom_arm9/Makefile"
+          echo "--- LIBS del Makefile por defecto:"
+          grep -n "LIBS\|LIBDIRS" "$MK" || true
+          # El guardado usa libfat: si el Makefile por defecto no la enlaza, la anadimos
+          FATROOT=""
+          if ! grep -q -- '-lfat' "$MK"; then
+            FATLIB=$(find "$BLOCKSDS" -name 'libfat.a' 2>/dev/null | head -n1)
+            echo "libfat encontrada en: $FATLIB"
+            if [ -n "$FATLIB" ]; then
+              FATROOT=$(dirname "$(dirname "$FATLIB")")
+            fi
+          fi
+          {
+            echo "BLOCKSDS := $BLOCKSDS"
+            echo "NAME := reflujo"
+            echo "GAME_TITLE := Reflujo"
+            if [ -n "$FATROOT" ]; then
+              echo "override LIBDIRS := $BLOCKSDS/libs/libnds $FATROOT"
+              echo "override LIBS := -lfat -lnds9"
+            fi
+            echo "include $BLOCKSDS/sys/default_makefiles/rom_arm9/Makefile"
+          } > Makefile.blocksds
           cat Makefile.blocksds
           make -f Makefile.blocksds
 
