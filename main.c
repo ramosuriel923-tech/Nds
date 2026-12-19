@@ -1,15 +1,23 @@
-// REFLUJO - demo de novela visual para Nintendo DS (libnds)
+// REFLUJO - demo de novela visual para Nintendo DS (libnds / BlocksDS)
 // Mecanica: ruleta rusa con vasos de chupito contra una demonio cantinera.
 // Beber sube tu ebriedad: desbloquea trucos, pero a 6 te desmayas (pierdes).
 //
-// Pantalla superior: dialogo. Pantalla inferior: la mesa.
-// Controles: Izq/Der = elegir vaso, A = beber, X = Espiar, Y = Empujon.
+// Pantalla superior: personaje + caja de dialogo.
+// Pantalla inferior (tactil): la mesa con los vasos (sprites), ebriedad y botones.
+// Controles: Izq/Der o tocar un vaso = elegir; A o BEBER = beber;
+//            X o ESPIAR = espiar; Y o EMPUJON = empujon.
 
 #include <nds.h>
+#include <fat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#include "fondo_bar.h"
+#include "personaje.h"
+#include "ui_sub.h"
+#include "audio.h"
 
 // BlocksDS (picolibc) no trae iprintf/siprintf: usamos las normales
 #ifndef iprintf
@@ -21,44 +29,356 @@
 
 #define GLASSES 6
 #define MAX_DRUNK 6
+#define N_ENDINGS 11
+#define START_COINS 3
+#define MAX_COINS 999
+
+// Limite de ebriedad del jugador (el PACTO lo reduce); ella siempre tiene MAX_DRUNK
+static int maxd = MAX_DRUNK;
+#define LIMIT(w) ((w) == 0 ? maxd : MAX_DRUNK)
+
+// Tipos de chupito: cuanto sube la ebriedad por trago (para los dos), precio y premio por ganar
+typedef struct { const char *name; int dose, price, reward; } Shot;
+static const Shot SHOTS[3] = {
+    { "SUAVE",  1, 0, 2 },
+    { "FUERTE", 3, 3, 4 },
+    { "BRUTAL", 5, 5, 7 },
+};
+static int shot_type;        // tipo elegido en la tienda
+
+// geometria de la pantalla inferior
+#define GLASS_Y 72
+#define GLASS_X(i) (8 + 40 * (i))
+#define BTN_Y 136
+#define BTN_H 40
 
 static PrintConsole top, bottom;
 static int glass[GLASSES];   // 1 = sigue en la mesa
+static int flying[GLASSES];  // 1 = el vaso esta volando hacia quien lo bebe
+static int fly_dy[GLASSES];
 static int lethal;           // indice del vaso letal
 static int drunk[2];         // 0 = tu, 1 = ella
 static int cur;              // cursor
 static const char *peekMsg = "";
+static int peekGlass = -1;   // vaso olfateado (se ve en el sprite)
+static int peekLethal;
+static int dirty;
+static int scr_mode;         // 0 partida, 1 menu (vasos de adorno), 2 otras pantallas
+static int anim_t;
 
-enum { R_CONTINUE = 0, R_YOU_DIE, R_SHE_DIES, R_YOU_PASS_OUT, R_SHE_PASSES_OUT };
+enum { E_NEUTRAL, E_HAPPY, E_BLUSH, E_ANGRY, E_SAD, E_CONFUSED };
+static int char_bg;
+static int sub_bg;
 
-static void wait_a(void) {
-    for (;;) {
-        swiWaitForVBlank();
-        scanKeys();
-        if (keysDown() & KEY_A) break;
-    }
-}
+enum { R_CONTINUE = 0, R_YOU_DIE, R_SHE_DIES, R_YOU_PASS_OUT, R_SHE_PASSES_OUT, R_SELF_POLL };
 
-static void say(const char *who, const char *txt) {
-    consoleSelect(&top);
-    consoleClear();
-    iprintf("\n %s\n\n ", who);
-    for (const char *p = txt; *p; p++) {
-        iprintf("%c", *p);
-        scanKeys();
-        if (!(keysHeld() & KEY_A)) {
-            swiWaitForVBlank();
-            swiWaitForVBlank();
+// Los 11 finales (indice = posicion en el guardado)
+enum { EN_PERDITION, EN_DARLING_DIED, EN_SELF_POLL, EN_COCYTUS, EN_BEHOLD, EN_PANDORA, EN_LUSSURIA,
+       EN_RIVEDER, EN_GODDESS, EN_PARADISE, EN_TOAST };
+
+// ---------------------------------------------------------------------
+// Guardado (finales desbloqueados). Usa FAT si el emulador/flashcard la da;
+// si no, el progreso dura solo mientras el juego esta abierto.
+// ---------------------------------------------------------------------
+#define SAVE_MAGIC 0x524C464Bu
+#define SAVE_PATH  "reflujo.sav"
+typedef struct { u32 magic; u16 plays; u16 seen[N_ENDINGS]; u16 coins; } SaveData;
+static SaveData sv;
+static int fat_ok;
+
+// Estado de una partida completa (campana de 4 pisos)
+typedef struct {
+    int lvl, duel, candles;
+    int silver, gold, frag, souls, visits;
+    int corner[3];
+} Run;
+static Run run;
+static int pact_ok = 1;      // el PACTO solo existe en la campana
+static int secret_on;        // modo 99 duelos
+static int showdown;         // duelos ganados en el modo 99
+
+static void load_save(void) {
+    memset(&sv, 0, sizeof sv);
+    sv.coins = START_COINS;
+    if (fat_ok) {
+        FILE *f = fopen(SAVE_PATH, "rb");
+        if (f) {
+            SaveData tmp;
+            if (fread(&tmp, sizeof tmp, 1, f) == 1 && tmp.magic == SAVE_MAGIC) sv = tmp;
+            fclose(f);
         }
     }
-    iprintf("\n\n\n                      [A] >");
-    wait_a();
+    sv.magic = SAVE_MAGIC;
+}
+
+static void store_save(void) {
+    if (!fat_ok) return;
+    FILE *f = fopen(SAVE_PATH, "wb");
+    if (f) { fwrite(&sv, sizeof sv, 1, f); fclose(f); }
+}
+
+static int endings_seen(void) {
+    int n = 0;
+    for (int i = 0; i < N_ENDINGS; i++) n += sv.seen[i] > 0;
+    return n;
+}
+
+// ---------------------------------------------------------------------
+// Sprites de la pantalla inferior
+// ---------------------------------------------------------------------
+static u16 *gfx_glass[10];
+static u16 *gfx_small[4];
+
+static void sprites_init(void) {
+    oamInit(&oamSub, SpriteMapping_1D_32, false);
+    dmaCopy(spr_pal, SPRITE_PALETTE_SUB, sizeof(spr_pal));
+    for (int i = 0; i < 10; i++) {
+        gfx_glass[i] = oamAllocateGfx(&oamSub, SpriteSize_32x32, SpriteColorFormat_256Color);
+        dmaCopy(spr_glass[i], gfx_glass[i], 1024);
+    }
+    for (int i = 0; i < 4; i++) {
+        gfx_small[i] = oamAllocateGfx(&oamSub, SpriteSize_16x16, SpriteColorFormat_256Color);
+        dmaCopy(spr_small[i], gfx_small[i], 256);
+    }
 }
 
 static int remaining(void) {
     int n = 0;
     for (int i = 0; i < GLASSES; i++) n += glass[i];
     return n;
+}
+
+// Coloca todos los sprites segun el estado (se manda a pantalla con oamUpdate)
+static void sprites_set(void) {
+    for (int i = 0; i < GLASSES; i++) {
+        int visible = (scr_mode != 2) && (glass[i] || flying[i]);
+        int base = shot_type * 3;
+        int frame = base;
+        int y = GLASS_Y + fly_dy[i];
+        if (scr_mode == 0 && i == cur && glass[i]) {
+            frame = base + 1;
+            y -= 6;
+            if (peekGlass == i) frame = peekLethal ? 9 : base + 2;
+        } else if (flying[i]) {
+            frame = base + 1;
+        }
+        oamSet(&oamSub, i, GLASS_X(i), y, 1, 0, SpriteSize_32x32, SpriteColorFormat_256Color,
+               gfx_glass[frame], -1, false, !visible, false, false, false);
+    }
+    int showArrow = (scr_mode == 0) && glass[cur];
+    int bob = ((anim_t >> 3) & 1) ? 2 : 0;
+    oamSet(&oamSub, 6, GLASS_X(cur) + 8, GLASS_Y - 28 + bob, 0, 0, SpriteSize_16x16,
+           SpriteColorFormat_256Color, gfx_small[0], -1, false, !showArrow, false, false, false);
+    for (int who = 0; who < 2; who++) {
+        for (int i = 0; i < MAX_DRUNK; i++) {
+            int frame = drunk[who] > i ? (who == 0 ? 1 : 2) : 3;
+            oamSet(&oamSub, 7 + who * MAX_DRUNK + i, 40 + 18 * i, who == 0 ? 4 : 22, 1, 0,
+                   SpriteSize_16x16, SpriteColorFormat_256Color, gfx_small[frame], -1,
+                   false, (scr_mode != 0 || i >= LIMIT(who)), false, false, false);
+        }
+    }
+}
+
+// Un fotograma: refresca sprites y espera al VBlank
+static void frame_sync(void) {
+    sprites_set();
+    swiWaitForVBlank();
+    oamUpdate(&oamSub);
+    anim_t++;
+}
+
+// El vaso vuela hacia quien lo bebe: dir +1 = hacia ti (abajo), -1 = hacia ella (arriba)
+static void glass_fly(int g, int dir) {
+    fly_dy[g] = 0;
+    for (int f = 0; f < 12; f++) {
+        fly_dy[g] += dir * 5;
+        frame_sync();
+    }
+    flying[g] = 0;
+    fly_dy[g] = 0;
+    frame_sync();
+}
+
+// ---------------------------------------------------------------------
+// Caja de dialogo (capa BG1 con transparencia sobre la pantalla superior)
+// ---------------------------------------------------------------------
+enum { BOX_NONE = 0, BOX_DIALOG = 1, BOX_FULL = 2, BOX_NARR = 3, BOX_TITLE = 4 };
+static int box_bg;
+static int box_state = -1;
+
+static void box_init(void) {
+    box_bg = bgInit(1, BgType_Text8bpp, BgSize_T_256x256, 4, 7);
+    u16 *tiles = (u16 *)bgGetGfxPtr(box_bg);
+    for (int i = 0; i < 32; i++) tiles[i] = 0;                         // tesela 0: vacia
+    for (int i = 0; i < 32; i++) tiles[32 + i] = 0xFEFE;               // tesela 1: oscura
+    for (int i = 0; i < 32; i++) tiles[64 + i] = (i < 8) ? 0xFDFD : 0xFEFE; // tesela 2: borde dorado arriba
+    BG_PALETTE[254] = RGB15(2, 1, 6);
+    BG_PALETTE[253] = RGB15(31, 24, 8);
+    REG_BLDCNT = BLEND_ALPHA | BLEND_SRC_BG1 | BLEND_DST_BG2 | BLEND_DST_BG3 | BLEND_DST_BACKDROP;
+    REG_BLDALPHA = 11 | (5 << 8);
+    bgSetPriority(box_bg, 0);
+    bgUpdate();
+}
+
+static void box_set(int mode) {
+    if (mode == box_state) return;
+    box_state = mode;
+    u16 *map = (u16 *)bgGetMapPtr(box_bg);
+    for (int i = 0; i < 32 * 32; i++) map[i] = 0;
+    switch (mode) {
+    case BOX_DIALOG:
+    case BOX_NARR:
+        if (mode == BOX_DIALOG) for (int c = 1; c <= 13; c++) { map[13 * 32 + c] = 2; map[14 * 32 + c] = 1; }
+        for (int c = 0; c < 32; c++) map[15 * 32 + c] = 2;
+        for (int r = 16; r < 24; r++) for (int c = 0; c < 32; c++) map[r * 32 + c] = 1;
+        break;
+    case BOX_FULL:
+        for (int c = 0; c < 32; c++) map[c] = 2;
+        for (int r = 1; r < 24; r++) for (int c = 0; c < 32; c++) map[r * 32 + c] = 1;
+        break;
+    case BOX_TITLE:
+        for (int c = 0; c < 32; c++) map[2 * 32 + c] = 2;
+        for (int r = 3; r < 10; r++) for (int c = 0; c < 32; c++) map[r * 32 + c] = 1;
+        break;
+    default: break;
+    }
+    if (mode == BOX_NONE) bgHide(box_bg); else bgShow(box_bg);
+}
+
+static void hide_dialog(void) {
+    if (box_state != BOX_NONE) {
+        box_set(BOX_NONE);
+        consoleSelect(&top);
+        consoleClear();
+    }
+}
+
+// Cambia la expresion del personaje (capa BG2)
+static void face(int e) {
+    sfx_expression(e);   // voz de la expresion (neutral = silencio)
+    swiWaitForVBlank();
+    dmaCopy(personaje_pix[e], bgGetGfxPtr(char_bg), 128 * 128);
+}
+
+static void wait_confirm(void) {
+    for (;;) {
+        frame_sync();
+        scanKeys();
+        if (keysDown() & (KEY_A | KEY_TOUCH)) break;
+    }
+}
+
+#define LINE_W 29
+static void say(const char *who, const char *txt) {
+    box_set(who[0] ? BOX_DIALOG : BOX_NARR);
+    consoleSelect(&top);
+    consoleClear();
+    if (who[0]) iprintf("\x1b[14;2H%s", who);
+    int row = 16, col = 0;
+    iprintf("\x1b[%d;2H", row);
+    for (const char *p = txt; *p; p++) {
+        if (*p == ' ') {
+            int n = 0;
+            for (const char *q = p + 1; *q && *q != ' '; q++) n++;
+            if (col + 1 + n > LINE_W) { row++; col = 0; iprintf("\x1b[%d;2H", row); continue; }
+        }
+        iprintf("%c", *p);
+        col++;
+        scanKeys();
+        if (!(keysHeld() & (KEY_A | KEY_TOUCH))) { frame_sync(); frame_sync(); }
+    }
+    iprintf("\x1b[22;28H>");
+    wait_confirm();
+}
+
+// ---------------------------------------------------------------------
+// Pantalla inferior: fondo, botones tactiles y textos
+// ---------------------------------------------------------------------
+static int nbtn;
+static int btn_x[4], btn_w;
+
+static void set_layout(int n) {
+    nbtn = n;
+    if (n == 3) { btn_w = 80; btn_x[0] = 0; btn_x[1] = 88; btn_x[2] = 176; }
+    else if (n == 4) { btn_w = 62; btn_x[0] = 0; btn_x[1] = 64; btn_x[2] = 128; btn_x[3] = 192; }
+    else        { btn_w = 160; btn_x[0] = 48; }
+}
+
+static void sub_redraw_bg(void) {
+    swiWaitForVBlank();
+    dmaCopy(sub_bg_pix, bgGetGfxPtr(sub_bg), sizeof(sub_bg_pix));
+}
+
+// Rectangulo en el fondo (x y ancho pares: la VRAM solo admite escrituras de 16 bits)
+static void rect(int x, int y, int w, int h, int c) {
+    u16 *vram = (u16 *)bgGetGfxPtr(sub_bg);
+    u16 v = (u16)(c | (c << 8));
+    for (int yy = y; yy < y + h; yy++)
+        for (int xx = x / 2; xx < (x + w) / 2; xx++) vram[yy * 128 + xx] = v;
+}
+
+// estado: 0 normal, 1 bloqueado, 2 marcado
+static void draw_button(int i, int state) {
+    static const u8 face_c[3]  = { SUBC_FACE,  SUBC_OFF_FACE,  SUBC_SEL_FACE };
+    static const u8 light_c[3] = { SUBC_LIGHT, SUBC_OFF_LIGHT, SUBC_SEL_LIGHT };
+    static const u8 dark_c[3]  = { SUBC_DARK,  SUBC_OFF_DARK,  SUBC_SEL_DARK };
+    int x = btn_x[i], w = btn_w;
+    rect(x, BTN_Y, w, BTN_H, dark_c[state]);
+    rect(x, BTN_Y, w - 2, BTN_H - 2, light_c[state]);
+    rect(x + 2, BTN_Y + 2, w - 4, BTN_H - 4, face_c[state]);
+}
+
+static void label(int slot, int row, const char *s) {
+    int len = (int)strlen(s);
+    int col = btn_x[slot] / 8 + (btn_w / 8 - len) / 2;
+    iprintf("\x1b[%d;%dH%s", row, col, s);
+}
+
+static int hit_button(int px, int py) {
+    if (py < BTN_Y || py >= BTN_Y + BTN_H) return -1;
+    for (int i = 0; i < nbtn; i++)
+        if (px >= btn_x[i] && px < btn_x[i] + btn_w) return i;
+    return -1;
+}
+
+static int hit_glass(int px, int py) {
+    if (py < 52 || py > 114) return -1;
+    for (int i = 0; i < GLASSES; i++)
+        if (glass[i] && px >= GLASS_X(i) - 4 && px < GLASS_X(i) + 36) return i;
+    return -1;
+}
+
+static void render_game(void) {
+    hide_dialog();
+    swiWaitForVBlank();
+    set_layout(4);
+    draw_button(0, 0);
+    draw_button(1, drunk[0] >= 2 ? 0 : 1);
+    draw_button(2, drunk[0] >= 3 ? 0 : 1);
+    draw_button(3, pact_ok ? 0 : 1);
+
+    consoleSelect(&bottom);
+    consoleClear();
+    iprintf("\x1b[1;1HTU");
+    iprintf("\x1b[3;1HELLA");
+    iprintf("\x1b[1;21H%d/%d", drunk[0], maxd);
+    iprintf("\x1b[3;21H%d/%d", drunk[1], MAX_DRUNK);
+    iprintf("\x1b[2;22H%s +%d", SHOTS[shot_type].name, SHOTS[shot_type].dose);
+    char buf[16];
+    label(0, 18, "BEBER");
+    siprintf(buf, "vaso %d", cur + 1);
+    label(0, 20, buf);
+    label(1, 18, "ESPIAR");
+    label(1, 20, drunk[0] >= 2 ? "+1 ebr." : "ebr. 2");
+    label(2, 18, "EMPUJON");
+    label(2, 20, drunk[0] >= 3 ? "+2 ebr." : "ebr. 3");
+    label(3, 18, "PACTO");
+    label(3, 20, "-1 lim.");
+    if (secret_on) iprintf("\x1b[4;21HDUELO %d/99", showdown + 1);
+    else           iprintf("\x1b[4;21HPISO %d D%d/3", run.lvl, run.duel);
+    iprintf("\x1b[5;21HVELAS %d", run.candles);
+    if (peekMsg[0]) iprintf("\x1b[15;2H%s", peekMsg);
+    iprintf("\x1b[22;3HToca un vaso o usa la cruz");
 }
 
 static void move_cursor(int dir) {
@@ -68,32 +388,15 @@ static void move_cursor(int dir) {
     }
 }
 
-static void draw(void) {
-    consoleSelect(&bottom);
-    consoleClear();
-    iprintf("\x1b[1;2HTU EBRIEDAD:  ");
-    for (int i = 0; i < MAX_DRUNK; i++) iprintf("%c", drunk[0] > i ? '#' : '-');
-    iprintf("\x1b[3;2HELLA:         ");
-    for (int i = 0; i < MAX_DRUNK; i++) iprintf("%c", drunk[1] > i ? '#' : '-');
-
-    iprintf("\x1b[8;3H");
-    for (int i = 0; i < GLASSES; i++) iprintf(glass[i] ? "(%d) " : " .  ", i + 1);
-    iprintf("\x1b[9;3H");
-    for (int i = 0; i < GLASSES; i++) iprintf(i == cur ? " ^  " : "    ");
-
-    iprintf("\x1b[13;2HA: beber el vaso %d", cur + 1);
-    iprintf(drunk[0] >= 2 ? "\x1b[15;2HX: Espiar  (+1 ebriedad)" : "\x1b[15;2HX: Espiar  [ebriedad 2]");
-    iprintf(drunk[0] >= 3 ? "\x1b[17;2HY: Empujon (+2 ebriedad)" : "\x1b[17;2HY: Empujon [ebriedad 3]");
-    if (peekMsg[0]) iprintf("\x1b[20;2H%s", peekMsg);
-}
-
 // Alguien bebe el vaso g. who: 0 = tu, 1 = ella
 static int drink(int who, int g) {
     glass[g] = 0;
+    flying[g] = 1;
     peekMsg = "";
+    peekGlass = -1;
     if (g == lethal) return who == 0 ? R_YOU_DIE : R_SHE_DIES;
-    drunk[who]++;
-    if (drunk[who] >= MAX_DRUNK) return who == 0 ? R_YOU_PASS_OUT : R_SHE_PASSES_OUT;
+    drunk[who] += SHOTS[shot_type].dose;
+    if (drunk[who] >= LIMIT(who)) return who == 0 ? R_YOU_PASS_OUT : R_SHE_PASSES_OUT;
     return R_CONTINUE;
 }
 
@@ -104,49 +407,100 @@ static int pick_random_glass(void) {
 }
 
 static int player_turn(void) {
+    dirty = 1;
     for (;;) {
-        draw();
-        swiWaitForVBlank();
+        if (dirty) { render_game(); dirty = 0; }
+        frame_sync();
         scanKeys();
         u32 k = keysDown();
-        if (k & KEY_LEFT)  move_cursor(-1);
-        if (k & KEY_RIGHT) move_cursor(1);
+        int act = 0; // 1 beber, 2 espiar, 3 empujon
 
-        if (k & KEY_A) {
+        if (k & KEY_LEFT)  { move_cursor(-1); peekGlass = -1; peekMsg = ""; dirty = 1; }
+        if (k & KEY_RIGHT) { move_cursor(1);  peekGlass = -1; peekMsg = ""; dirty = 1; }
+        if (k & KEY_A) act = 1;
+        if (k & KEY_X) act = 2;
+        if (k & KEY_Y) act = 3;
+        if (k & KEY_B) act = 4;
+        if (k & KEY_TOUCH) {
+            touchPosition t;
+            touchRead(&t);
+            int g = hit_glass(t.px, t.py);
+            if (g >= 0) {
+                if (g != cur) { cur = g; peekGlass = -1; peekMsg = ""; dirty = 1; }
+            } else {
+                int b = hit_button(t.px, t.py);
+                if (b == 0) act = 1;
+                if (b == 1) act = 2;
+                if (b == 2) act = 3;
+                if (b == 3) act = 4;
+            }
+        }
+
+        if (act == 4) {
+            if (!pact_ok) { peekMsg = "El pacto no vale aqui."; dirty = 1; continue; }
+            maxd--;
+            if (maxd <= 0) {
+                say("TU", "Firmas otro pacto. Tu limite llega a cero y tu cuerpo ya no es tuyo.");
+                return R_SELF_POLL;
+            }
+            cur = lethal;
+            peekGlass = lethal;
+            peekLethal = 1;
+            peekMsg = "Pacto: ves el vaso letal.";
+            dirty = 1;
+            say("TU", "Firmas un pacto con la oscuridad. Ves el vaso maldito... pero tu limite baja.");
+            if (drunk[0] >= maxd) {
+                say("TU", "Tu cuerpo ya no aguanta ni lo que habias bebido...");
+                return R_YOU_PASS_OUT;
+            }
+            continue;
+        }
+        if (act == 1) {
+            int g = cur;
             char buf[64];
-            siprintf(buf, "Tomas el vaso %d y te lo bebes de un trago...", cur + 1);
+            siprintf(buf, "Tomas el vaso %d y te lo bebes de un trago...", g + 1);
             say("TU", buf);
-            int r = drink(0, cur);
+            int r = drink(0, g);
+            glass_fly(g, +1);
             if (r == R_CONTINUE) {
-                say("FEMME", "Hmm. Limpio. Que aburrido... y que adorable.");
+                face(E_BLUSH);
+                say("FEMME SOULE", "Hmm. Limpio. Que aburrido... y que adorable.");
                 move_cursor(1);
             }
             return r;
         }
-        if (k & KEY_X) {
-            if (drunk[0] < 2) { peekMsg = "Aun estas muy sobrio."; continue; }
+        if (act == 2) {
+            if (drunk[0] < 2) { peekMsg = "Aun estas muy sobrio."; dirty = 1; continue; }
             drunk[0]++;
-            if (drunk[0] >= MAX_DRUNK) {
+            if (drunk[0] >= maxd) {
                 say("TU", "El mundo da vueltas. El bar se inclina. Todo se apaga...");
                 return R_YOU_PASS_OUT;
             }
             int lies = (drunk[0] >= 4) && (rand() % 100 < 30); // ebrio = vision poco fiable
             int isLethal = (cur == lethal) ^ lies;
+            peekGlass = cur;
+            peekLethal = isLethal;
             peekMsg = isLethal ? "Huele a azufre... (letal?)" : "Huele dulce... (segura?)";
+            dirty = 1;
             say("TU", "Entrecierras los ojos y hueles el vaso...");
+            continue;
         }
-        if (k & KEY_Y) {
-            if (drunk[0] < 3) { peekMsg = "Necesitas mas valor liquido."; continue; }
+        if (act == 3) {
+            if (drunk[0] < 3) { peekMsg = "Necesitas mas valor liquido."; dirty = 1; continue; }
             drunk[0] += 2;
-            if (drunk[0] >= MAX_DRUNK) {
+            if (drunk[0] >= maxd) {
                 say("TU", "Intentas moverte rapido... y el suelo te recibe de cara.");
                 return R_YOU_PASS_OUT;
             }
-            say("TU", "!Empujon! Deslizas el vaso hasta los labios de Femme.");
-            say("FEMME", "?!  Oye, eso es trampa... me encanta.");
-            int r = drink(1, cur);
+            int g = cur;
+            say("TU", "!Empujon! Deslizas el vaso hasta los labios de Mirella.");
+            face(E_CONFUSED);
+            say("FEMME SOULE", "?!  Oye, eso es trampa... me encanta.");
+            int r = drink(1, g);
+            glass_fly(g, -1);
             if (r == R_CONTINUE) {
-                say("FEMME", "Ja. Tuviste suerte, cielo. Solo eso.");
+                face(E_HAPPY);
+                say("FEMME SOULE", "Ja. Tuviste suerte, cielo. Solo eso.");
                 move_cursor(1);
             }
             return r;
@@ -155,7 +509,7 @@ static int player_turn(void) {
 }
 
 static int demon_turn(void) {
-    draw();
+    render_game();
     int g = pick_random_glass();
     if (remaining() > 1 && g == lethal) g = pick_random_glass(); // ella es lista
 
@@ -163,9 +517,11 @@ static int demon_turn(void) {
         int t = pick_random_glass();
         char buf[64];
         siprintf(buf, "Truco: Empujon. Vaso %d, para ti, cielo.", t + 1);
-        say("FEMME", buf);
+        face(E_HAPPY);
+        say("FEMME SOULE", buf);
         drunk[1]++;
         int r = drink(0, t);
+        glass_fly(t, +1);
         if (r == R_CONTINUE) {
             say("TU", "Tragas con dificultad. Sigues vivo.");
             if (!glass[cur]) move_cursor(1);
@@ -175,135 +531,782 @@ static int demon_turn(void) {
 
     char buf[64];
     siprintf(buf, "Mi turno. El vaso %d... salud.", g + 1);
-    say("FEMME", buf);
+    face(E_NEUTRAL);
+    say("FEMME SOULE", buf);
     int r = drink(1, g);
+    glass_fly(g, -1);
     if (r == R_CONTINUE) {
-        say("FEMME", "Mmm. Todavia no. Tu turno.");
+        say("FEMME SOULE", "Mmm. Todavia no. Tu turno.");
         if (!glass[cur]) move_cursor(1);
     }
     return r;
 }
 
 static void new_round(void) {
-    for (int i = 0; i < GLASSES; i++) glass[i] = 1;
+    for (int i = 0; i < GLASSES; i++) { glass[i] = 1; flying[i] = 0; fly_dy[i] = 0; }
     lethal = rand() % GLASSES;
     drunk[0] = drunk[1] = 0;
     cur = 0;
     peekMsg = "";
-}
-
-static void intro(void) {
-    say("", "Pandemonium. El bar del Infierno. Huele a azufre y a ron barato.");
-    say("FEMME", "Bienvenido, alma pequena. Seis vasos. Uno esta maldito.");
-    say("FEMME", "Quien lo beba, pierde el alma. Quien se desmaye, tambien.");
-    say("TU", "(Solo tengo que sobrevivir una noche...)");
-    say("FEMME", "Beber te hara mas valiente... y mas torpe. Elige bien.");
-}
-
-static void ending(int r) {
-    switch (r) {
-    case R_YOU_DIE:
-        say("", "El liquido te quema por dentro. Tu alma sale de ti como humo.");
-        say("FEMME", "Que lastima. Ahora seras mi companero... para siempre.");
-        say("", "FINAL MALO: Cliente habitual");
-        break;
-    case R_YOU_PASS_OUT:
-        say("", "Despiertas en la barra. Ella te sonrie. Ya no recuerdas tu nombre.");
-        say("", "FINAL MALO: Resaca eterna");
-        break;
-    case R_SHE_DIES:
-        say("FEMME", "!Cof...! Imposible... mi propia casa...");
-        say("FEMME", "Esta bien. Me debes... una cita. Y yo cumplo mis deudas.");
-        say("", "FINAL BUENO: La demonio paga");
-        break;
-    case R_SHE_PASSES_OUT:
-        say("FEMME", "Uf... el techo... se mueve... ven aca, tu...");
-        say("", "Ella cae dormida sobre la barra. Sales de Pandemonium sin mirar atras.");
-        say("", "FINAL BUENO: Ultimo en pie");
-        break;
-    }
-    say("", "Fin del demo. Pulsa A para jugar de nuevo.");
+    peekGlass = -1;
 }
 
 // ---------------------------------------------------------------------
-// Fondo del bar (arte original dibujado con codigo, imagen de 8 bits)
+// Finales
 // ---------------------------------------------------------------------
-static u8 scene[256 * 192];
+static const char *END_NAME[N_ENDINGS] = {
+    "PERDITION", "DARLING DIED", "SELF-POLLUTION", "COCYTUS", "HELL IS WITHIN YOU",
+    "PANDORA'S BOX", "LUSSURIA", "RIVEDER LE STELLE", "GODDESS REGAINED",
+    "PARADISE LOST", "A TOAST TO HELL"
+};
+static const char *END_KIND[N_ENDINGS] = {
+    "MALO", "MALO", "MALO", "MALO", "MALO", "MALO", "MALO",
+    "AMBIGUO", "VERDADERO", "FELIZ", "FELIZ SECRETO"
+};
+static const char *END_HINT[N_ENDINGS] = {
+    "Pierde sin tener velas", "Pierde y sube escaleras", "Abusa del pacto",
+    "Sal con 3 almas malditas", "Cierra sin el fragmento", "Mira los cuadros en orden",
+    "Visita su cuarto 3 veces", "Sal con las 2 llaves", "Llaves, fragmento, cerrar",
+    "Quedate al final", "99 duelos en el infierno"
+};
 
-static void rect(int x, int y, int w, int h, u8 c) {
-    for (int j = y; j < y + h && j < 192; j++)
-        for (int i = x; i < x + w && i < 256; i++)
-            scene[j * 256 + i] = c;
+// ---------------------------------------------------------------------
+// Menu, como jugar y galeria de finales
+// ---------------------------------------------------------------------
+static void title_top(void) {
+    box_set(BOX_TITLE);
+    consoleSelect(&top);
+    consoleClear();
+    iprintf("\x1b[4;9HR E F L U J O");
+    iprintf("\x1b[6;5HRuleta rusa en el infierno");
+    iprintf("\x1b[8;9HFinales: %d/%d", endings_seen(), N_ENDINGS);
 }
 
-static void build_bar_background(void) {
-    // Paleta (el indice 255 lo usa la consola para el texto: no tocar)
-    BG_PALETTE[1]  = RGB15(6, 2, 10);    // pared oscura
-    BG_PALETTE[2]  = RGB15(9, 3, 12);    // pared clara
-    BG_PALETTE[3]  = RGB15(14, 9, 4);    // estante
-    BG_PALETTE[4]  = RGB15(31, 10, 10);  // botella roja
-    BG_PALETTE[5]  = RGB15(10, 26, 12);  // botella verde
-    BG_PALETTE[6]  = RGB15(12, 16, 31);  // botella azul
-    BG_PALETTE[7]  = RGB15(31, 26, 8);   // botella ambar
-    BG_PALETTE[8]  = RGB15(10, 5, 3);    // barra
-    BG_PALETTE[9]  = RGB15(16, 9, 5);    // borde de la barra
-    BG_PALETTE[10] = RGB15(31, 24, 10);  // luz de lampara
-    BG_PALETTE[11] = RGB15(1, 0, 3);     // caja de dialogo
-    BG_PALETTE[12] = RGB15(24, 4, 8);    // borde rojo
+static void ui_menu(int sel) {
+    set_layout(4);
+    for (int i = 0; i < 4; i++)
+        draw_button(i, i == sel ? 2 : ((i == 3 && !sv.seen[EN_PARADISE]) ? 1 : 0));
+    consoleSelect(&bottom);
+    consoleClear();
+    label(0, 19, "JUGAR");
+    label(1, 18, "COMO");
+    label(1, 20, "JUGAR");
+    label(2, 19, "FINALES");
+    label(3, 18, "99");
+    label(3, 20, "DUELOS");
+    iprintf("\x1b[22;5HCruz + A, o toca un boton");
+}
 
-    // Caja de dialogo (parte alta de la pantalla)
-    rect(0, 0, 256, 80, 11);
-    rect(0, 80, 256, 2, 12);
+static void back_screen(void) {
+    scr_mode = 2;
+    sub_redraw_bg();
+    set_layout(1);
+    draw_button(0, 2);
+    consoleSelect(&bottom);
+    consoleClear();
+    label(0, 19, "VOLVER");
+}
 
-    // Pared
-    rect(0, 82, 256, 28, 1);
-    rect(0, 110, 256, 40, 2);
-
-    // Estantes y botellas
-    rect(0, 118, 256, 4, 3);
-    rect(0, 142, 256, 4, 3);
-    for (int k = 0; k < 8; k++) {
-        int x = 20 + k * 28;
-        rect(x, 104, 8, 14, (u8)(4 + (k % 4)));
-        rect(x + 3, 98, 2, 6, (u8)(4 + (k % 4)));
-        rect(x + 10, 128, 8, 14, (u8)(4 + ((k + 2) % 4)));
-        rect(x + 13, 122, 2, 6, (u8)(4 + ((k + 2) % 4)));
+static void wait_back(void) {
+    for (;;) {
+        frame_sync();
+        scanKeys();
+        u32 k = keysDown();
+        if (k & (KEY_A | KEY_B)) return;
+        if (k & KEY_TOUCH) {
+            touchPosition t;
+            touchRead(&t);
+            if (hit_button(t.px, t.py) == 0) return;
+        }
     }
-
-    // Lampara colgante
-    rect(126, 84, 2, 10, 3);
-    rect(118, 94, 18, 6, 10);
-
-    // Barra
-    rect(0, 156, 256, 36, 8);
-    rect(0, 154, 256, 4, 9);
-
-    dmaCopy(scene, bgGetGfxPtr(bgInit(3, BgType_Bmp8, BgSize_B8_256x256, 2, 0)),
-            sizeof(scene));
 }
 
-int main(void) {
-    videoSetMode(MODE_5_2D);
-    videoSetModeSub(MODE_0_2D);
-    vramSetBankA(VRAM_A_MAIN_BG);
-    vramSetBankC(VRAM_C_SUB_BG);
-    consoleInit(&top,    0, BgType_Text4bpp, BgSize_T_256x256, 1, 1, true,  true);
-    build_bar_background();
-    consoleInit(&bottom, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0, false, true);
+static void show_howto(void) {
+    back_screen();
+    box_set(BOX_FULL);
+    consoleSelect(&top);
+    consoleClear();
+    iprintf("\x1b[1;11HCOMO JUGAR");
+    iprintf("\x1b[3;2HHay 6 vasos y 1 esta maldito.");
+    iprintf("\x1b[4;2HBeben por turnos, tu y ella.");
+    iprintf("\x1b[5;2HBeber el maldito = pierdes.");
+    iprintf("\x1b[6;2HCada vaso limpio te embriaga.");
+    iprintf("\x1b[7;2HA 6 de ebriedad te desmayas.");
+    iprintf("\x1b[9;2HESPIAR (ebr. 2): oler un vaso.");
+    iprintf("\x1b[10;2H  Muy borracho, puedes fallar.");
+    iprintf("\x1b[11;2HEMPUJON (ebr. 3): ella bebe.");
+    iprintf("\x1b[13;2HToca un vaso o usa la cruz.");
+    iprintf("\x1b[14;2HA o toque en BEBER para beber.");
+    iprintf("\x1b[15;2HPACTO (B): ves el vaso letal,");
+    iprintf("\x1b[16;2H  pero baja tu limite de ebriedad.");
+    iprintf("\x1b[18;2HArte: Cute Maid Portrait,");
+    iprintf("\x1b[19;2Hde Jupiter's Daughter (edit.)");
+    wait_back();
+}
 
-    srand(time(NULL));
+static void show_gallery(void) {
+    int page = 0;
+    const int per = 6, pages = (N_ENDINGS + per - 1) / per;
+    for (;;) {
+        scr_mode = 2;
+        sub_redraw_bg();
+        set_layout(3);
+        draw_button(0, 0);
+        draw_button(1, 2);
+        draw_button(2, 0);
+        consoleSelect(&bottom);
+        consoleClear();
+        label(0, 19, "<");
+        label(1, 19, "VOLVER");
+        label(2, 19, ">");
+        box_set(BOX_FULL);
+        consoleSelect(&top);
+        consoleClear();
+        iprintf("\x1b[1;2HFINALES %d/%d  Partidas: %d", endings_seen(), N_ENDINGS, sv.plays);
+        for (int j = 0; j < per; j++) {
+            int i = page * per + j;
+            if (i >= N_ENDINGS) break;
+            int row = 3 + j * 3;
+            if (sv.seen[i]) {
+                iprintf("\x1b[%d;2H[x] %s", row, END_NAME[i]);
+                iprintf("\x1b[%d;6H%s  x%d", row + 1, END_KIND[i], sv.seen[i]);
+            } else {
+                iprintf("\x1b[%d;2H[ ] ????????", row);
+                iprintf("\x1b[%d;6H%s", row + 1, END_HINT[i]);
+            }
+        }
+        iprintf("\x1b[22;2HPag %d/%d", page + 1, pages);
+        if (fat_ok) iprintf("\x1b[22;16HGuardado: si");
+        else        iprintf("\x1b[22;16HGuardado: no");
+        int redo = 0;
+        while (!redo) {
+            frame_sync();
+            scanKeys();
+            u32 k = keysDown();
+            if (k & KEY_B) return;
+            if (k & KEY_LEFT)  { page = (page + pages - 1) % pages; redo = 1; }
+            if (k & KEY_RIGHT) { page = (page + 1) % pages; redo = 1; }
+            if (k & KEY_TOUCH) {
+                touchPosition t;
+                touchRead(&t);
+                int b = hit_button(t.px, t.py);
+                if (b == 1) return;
+                if (b == 0) { page = (page + pages - 1) % pages; redo = 1; }
+                if (b == 2) { page = (page + 1) % pages; redo = 1; }
+            }
+        }
+    }
+}
 
+// Tienda de chupitos. Devuelve 1 si el jugador eligio uno, 0 si vuelve al menu.
+static void shop_draw(int sel, const char *msg) {
+    int afford[3];
+    for (int i = 0; i < 3; i++) afford[i] = sv.coins >= SHOTS[i].price;
+    set_layout(3);
+    for (int i = 0; i < 3; i++) draw_button(i, i == sel ? 2 : (afford[i] ? 0 : 1));
+
+    consoleSelect(&bottom);
+    consoleClear();
+    iprintf("\x1b[2;2HMonedas: %d", sv.coins);
+    char buf[16];
+    for (int i = 0; i < 3; i++) {
+        label(i, 18, SHOTS[i].name);
+        if (SHOTS[i].price == 0) siprintf(buf, "+%d gratis", SHOTS[i].dose);
+        else                     siprintf(buf, "+%d  %d mon", SHOTS[i].dose, SHOTS[i].price);
+        label(i, 20, buf);
+    }
+    if (msg[0]) iprintf("\x1b[15;2H%s", msg);
+    iprintf("\x1b[22;2HCruz + A o toca  |  B: volver");
+
+    consoleSelect(&top);
+    consoleClear();
+    iprintf("\x1b[1;7HTIENDA DE CHUPITOS");
+    iprintf("\x1b[3;2HMonedas: %d", sv.coins);
+    iprintf("\x1b[5;2H%s: +%d ebriedad por trago", SHOTS[sel].name, SHOTS[sel].dose);
+    iprintf("\x1b[6;2H(vale para ti y para ella)");
+    switch (sel) {
+    case 0:
+        iprintf("\x1b[9;2HSeguro pero lento: tardas en");
+        iprintf("\x1b[10;2Hdesbloquear espiar y empujon.");
+        iprintf("\x1b[13;2HGratis. Ganas +%d monedas.", SHOTS[0].reward);
+        break;
+    case 1:
+        iprintf("\x1b[9;2HTrucos al segundo trago, pero");
+        iprintf("\x1b[10;2Hte tumban en solo dos.");
+        iprintf("\x1b[13;2HCuesta %d. Ganas +%d monedas.", SHOTS[1].price, SHOTS[1].reward);
+        break;
+    default:
+        iprintf("\x1b[9;2HTrucos con un solo trago.");
+        iprintf("\x1b[10;2HEl siguiente ya te tumba.");
+        iprintf("\x1b[13;2HCuesta %d. Ganas +%d monedas.", SHOTS[2].price, SHOTS[2].reward);
+        break;
+    }
+    iprintf("\x1b[16;2HPerder siempre da +1 moneda.");
+}
+
+static int shop_screen(void) {
+    int sel = shot_type;
+    const char *msg = "";
+    scr_mode = 1;                 // vasos de adorno, con el color del tipo elegido
+    sub_redraw_bg();
+    box_set(BOX_FULL);
+    shot_type = sel;
+    shop_draw(sel, msg);
+    for (;;) {
+        frame_sync();
+        scanKeys();
+        u32 k = keysDown();
+        int act = -1;
+        int moved = 0;
+        if (k & KEY_LEFT)  { sel = (sel + 2) % 3; moved = 1; }
+        if (k & KEY_RIGHT) { sel = (sel + 1) % 3; moved = 1; }
+        if (k & KEY_B) return 0;
+        if (k & KEY_A) act = sel;
+        if (k & KEY_TOUCH) {
+            touchPosition t;
+            touchRead(&t);
+            int b = hit_button(t.px, t.py);
+            if (b >= 0) { if (b != sel) moved = 1; sel = b; act = b; }
+        }
+        if (moved) { msg = ""; shot_type = sel; shop_draw(sel, msg); }
+        if (act >= 0) {
+            if (sv.coins >= SHOTS[act].price) {
+                sv.coins -= SHOTS[act].price;
+                shot_type = act;
+                store_save();
+                return 1;
+            }
+            msg = "No te alcanzan las monedas.";
+            shop_draw(sel, msg);
+        }
+    }
+}
+
+// Devuelve 0 = JUGAR (campana) o 3 = modo secreto 99 duelos
+static int menu_screen(void) {
+    int sel = 0;
+    int redo = 1;
+    for (;;) {
+        if (redo) {
+            scr_mode = 1;
+            sub_redraw_bg();
+            title_top();
+            ui_menu(sel);
+            redo = 0;
+            dirty = 0;
+        }
+        if (dirty) { ui_menu(sel); dirty = 0; }
+        frame_sync();
+        scanKeys();
+        u32 k = keysDown();
+        int act = -1;
+        if (k & KEY_LEFT)  { sel = (sel + 3) % 4; dirty = 1; }
+        if (k & KEY_RIGHT) { sel = (sel + 1) % 4; dirty = 1; }
+        if (k & KEY_A) act = sel;
+        if (k & KEY_TOUCH) {
+            touchPosition t;
+            touchRead(&t);
+            int b = hit_button(t.px, t.py);
+            if (b >= 0) { sel = b; act = b; }
+        }
+        if (act == 0) return 0;
+        if (act == 1) { show_howto(); redo = 1; }
+        if (act == 2) { show_gallery(); redo = 1; }
+        if (act == 3) {
+            if (sv.seen[EN_PARADISE]) return 3;
+            consoleSelect(&bottom);
+            iprintf("\x1b[15;1HBloqueado: logra PARADISE LOST");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// HISTORIA: campana de 4 pisos x 3 duelos contra Femme Soule
+// ---------------------------------------------------------------------
+static void start_run(void) {
+    memset(&run, 0, sizeof run);
+    run.candles = 3;
+    maxd = MAX_DRUNK;
+    pact_ok = 1;
+    secret_on = 0;
+}
+
+static void add_coins(int n) {
+    sv.coins = (u16)((sv.coins + n > MAX_COINS) ? MAX_COINS : sv.coins + n);
+}
+
+// Menu de opciones vertical en la pantalla tactil (hasta 5). Devuelve el indice elegido.
+static void draw_vbutton(int y, int h, int state) {
+    static const u8 face_c[3]  = { SUBC_FACE,  SUBC_OFF_FACE,  SUBC_SEL_FACE };
+    static const u8 light_c[3] = { SUBC_LIGHT, SUBC_OFF_LIGHT, SUBC_SEL_LIGHT };
+    static const u8 dark_c[3]  = { SUBC_DARK,  SUBC_OFF_DARK,  SUBC_SEL_DARK };
+    rect(16, y, 224, h, dark_c[state]);
+    rect(16, y, 222, h - 2, light_c[state]);
+    rect(18, y + 2, 220, h - 4, face_c[state]);
+}
+
+static void ask_draw(const char **opts, int n, int sel) {
+    swiWaitForVBlank();
+    for (int i = 0; i < n; i++) draw_vbutton(4 + i * 38, 34, i == sel ? 2 : 0);
+    consoleSelect(&bottom);
+    consoleClear();
+    for (int i = 0; i < n; i++) {
+        int len = (int)strlen(opts[i]);
+        iprintf("\x1b[%d;%dH%s", (4 + i * 38 + 13) / 8, (32 - len) / 2, opts[i]);
+    }
+}
+
+static int ask(const char **opts, int n) {
+    scr_mode = 2;
+    sub_redraw_bg();
+    int sel = 0;
+    ask_draw(opts, n, sel);
+    for (;;) {
+        frame_sync();
+        scanKeys();
+        u32 k = keysDown();
+        if (k & KEY_UP)   { sel = (sel + n - 1) % n; ask_draw(opts, n, sel); }
+        if (k & KEY_DOWN) { sel = (sel + 1) % n;     ask_draw(opts, n, sel); }
+        if (k & KEY_A) return sel;
+        if (k & KEY_TOUCH) {
+            touchPosition t;
+            touchRead(&t);
+            int i = (t.py - 4) / 38;
+            if (t.py >= 4 && i < n && (t.py - 4) % 38 < 34 && t.px >= 16 && t.px < 240) return i;
+        }
+    }
+}
+
+static void shot_line(void) {
+    switch (shot_type) {
+    case 0: say("FEMME SOULE", "Chupitos suaves, como los de una novata. Cada trago sube uno."); break;
+    case 1: say("FEMME SOULE", "Chupitos fuertes! Cada trago sube tres. Para los dos, cielo."); break;
+    default: say("FEMME SOULE", "Brutales. Cada trago sube CINCO. Esto se acaba rapido..."); break;
+    }
+}
+
+static const char *DUEL_LINE[4][3] = {
+    { "Primera ronda, Darling. Seis vasos, uno maldito. Tu alma es la apuesta.",
+      "Vas bien, cielo. Pero la noche es larga y el ron, mas.",
+      "Ultima ronda del primer piso. Brindemos por tu mala suerte." },
+    { "Segundo piso. Aqui las bebidas cobran intereses.",
+      "Me gusta cuando sudas, Darling. Bebe.",
+      "Dime que no piensas irte... aun no has terminado conmigo." },
+    { "Tercer piso. Ya casi no recuerdas tu nombre, verdad?",
+      "No mires la puerta. Mirame a mi.",
+      "Si pierdes, te quedas. Si ganas, tambien. Bebe." },
+    { "Cuarto piso. Aqui se acaba el juego... o empieza el de verdad.",
+      "Ya no me tienes miedo. Eso me asusta un poco.",
+      "Ultimo vaso, Darling. Elige bien." }
+};
+
+static void level_intro(int lvl) {
+    switch (lvl) {
+    case 1:
+        face(E_NEUTRAL);
+        say("", "Arte del personaje: Cute Maid Portrait, de Jupiter's Daughter (edit.).");
+        say("", "Pandemonium. El bar del Infierno. Huele a azufre y a ron barato.");
+        face(E_HAPPY);
+        say("FEMME SOULE", "Bienvenido, Darling. Soy Femme Soule. Seis vasos. Uno esta maldito.");
+        face(E_NEUTRAL);
+        say("FEMME SOULE", "Quien beba el maldito, pierde el alma. Quien se desmaye, tambien.");
+        say("TU", "(Solo tengo que sobrevivir cuatro pisos... tres duelos en cada uno.)");
+        say("", "Tienes 3 velas. Si pierdes, una vela te deja volver. Sin velas, no hay vuelta.");
+        break;
+    case 2:
+        face(E_BLUSH);
+        say("", "Piso dos. Los cuadros del pasillo te siguen con la mirada.");
+        say("FEMME SOULE", "(tarareando) Puerta, copa, llave... asi me gustan: en orden, Darling.");
+        break;
+    case 3:
+        face(E_NEUTRAL);
+        say("", "Piso tres. La musica baja. Femme Soule ya no sonrie tanto.");
+        say("FEMME SOULE", "Nadie se va de mi bar, Darling. Nadie.");
+        break;
+    default:
+        face(E_SAD);
+        say("", "Piso cuatro. El techo del bar es un cielo roto.");
+        say("FEMME SOULE", "Esto ya no es un juego de bebidas. Es la pregunta que has evitado toda tu vida.");
+        break;
+    }
+    shot_line();
+}
+
+// Un duelo (con reintentos por velas). Devuelve -1 si ganas, -2 (solo modo 99) si se acaba,
+// o el id de un final.
+static int duel(void) {
     for (;;) {
         new_round();
-        intro();
-
+        music_play(MUS_PARTIDA);
+        scr_mode = 0;
+        sub_redraw_bg();
+        dirty = 1;
+        render_game();
+        if (!secret_on) {
+            face((run.lvl == 4 && run.duel == 3) ? E_SAD : E_HAPPY);
+            say("FEMME SOULE", DUEL_LINE[run.lvl - 1][run.duel - 1]);
+        }
         int r = R_CONTINUE;
         while (r == R_CONTINUE) {
             r = player_turn();
             if (r != R_CONTINUE) break;
             r = demon_turn();
         }
-        ending(r);
+        if (r == R_SELF_POLL) return EN_SELF_POLL;
+
+        if (r == R_SHE_DIES || r == R_SHE_PASSES_OUT) {
+            int gain = SHOTS[shot_type].reward;
+            add_coins(gain);
+            store_save();
+            char b[64];
+            if (secret_on) {
+                siprintf(b, "Duelo %d/99 superado. +%d monedas.", showdown + 1, gain);
+                say("", b);
+            } else {
+                if (r == R_SHE_DIES) {
+                    face(E_SAD);
+                    say("FEMME SOULE", "!Cof...! Imposible... en mi propia casa...");
+                } else {
+                    face(E_CONFUSED);
+                    say("FEMME SOULE", "Uf... el techo... se mueve... Eres bueno, Darling.");
+                }
+                siprintf(b, "Ganas %d monedas. Monedas: %d", gain, sv.coins);
+                say("", b);
+            }
+            return -1;
+        }
+
+        // perdiste
+        add_coins(1);
+        store_save();
+        if (r == R_YOU_DIE)
+            say("", "El liquido te quema por dentro. Tu alma sale de ti como humo.");
+        if (secret_on) {
+            if (run.candles <= 0) {
+                say("", "Se apaga la ultima vela. Se acaban tus duelos.");
+                return -2;
+            }
+            run.candles--;
+            char b[48];
+            siprintf(b, "Una vela se apaga. Te quedan %d.", run.candles);
+            say("", b);
+            continue;
+        }
+        if (run.candles <= 0) return EN_PERDITION;
+        if (r == R_YOU_PASS_OUT) {
+            say("", "Despiertas en el bano, con la cara en el suelo frio.");
+            const char *o[2] = { "Subir ya (35% de caer)", "Esperar (pierdes una vela)" };
+            int c = ask(o, 2);
+            if (c == 0) {
+                if (rand() % 100 < 35) return EN_DARLING_DIED;
+                say("", "Subes las escaleras pegado a la pared. Llegas de una pieza.");
+                face(E_BLUSH);
+                say("FEMME SOULE", "Que valiente... y que torpe, cielo. Otra vez.");
+                continue;
+            }
+        }
+        run.candles--;
+        char b[48];
+        siprintf(b, "Una vela se apaga. Te quedan %d.", run.candles);
+        say("", b);
+        face(E_HAPPY);
+        say("FEMME SOULE", "Otra vez, Darling. Siempre vuelves.");
+    }
+}
+
+// Los tres cuadros: hay que examinarlos en el orden correcto (puerta, copa, llave)
+static int paintings(void) {
+    static const char *names[3] = { "I. La copa vacia", "II. La llave rota", "III. La puerta cerrada" };
+    static const char *desc[3] = {
+        "Una copa sin fondo. Femme brinda desde el otro lado del vidrio.",
+        "Una llave partida en dos. Lloras sin saber por que.",
+        "Una puerta sin manija. Detras suena una risa."
+    };
+    int used[3] = { 0, 0, 0 };
+    int order[3];
+    say("", "Tres cuadros pintados por Femme Soule. Examinalos uno por uno.");
+    for (int k = 0; k < 3; k++) {
+        const char *o[3];
+        int id[3];
+        int n = 0;
+        for (int i = 0; i < 3; i++) if (!used[i]) { o[n] = names[i]; id[n++] = i; }
+        int c = (n == 1) ? 0 : ask(o, n);
+        order[k] = id[c];
+        used[id[c]] = 1;
+        say("", desc[id[c]]);
+    }
+    if (order[0] == 2 && order[1] == 0 && order[2] == 1) return EN_PANDORA;
+    say("", "Los cuadros se acomodan solos. No pasa nada... por ahora.");
+    return -1;
+}
+
+// Exploracion al inicio de cada piso. Devuelve -1 o el id de un final.
+static int explore(int lvl) {
+    for (;;) {
+        const char *opts[5];
+        int ids[5];
+        int n = 0;
+        opts[n] = "Habitacion de Femme";  ids[n++] = 0;
+        opts[n] = "Los tres cuadros";     ids[n++] = 1;
+        if (lvl <= 3 && !run.corner[lvl - 1]) { opts[n] = "Rincon oscuro";   ids[n++] = 2; }
+        if (lvl == 2 && !run.silver)          { opts[n] = "Cofre plateado";  ids[n++] = 3; }
+        if (lvl == 3 && !run.gold)            { opts[n] = "Cofre dorado";    ids[n++] = 4; }
+        if (lvl == 4 && !run.frag)            { opts[n] = "Altar roto";      ids[n++] = 5; }
+        opts[n] = "Seguir al duelo";          ids[n++] = 6;
+
+        say("", "Antes del duelo tienes un momento. A donde vas?");
+        int c = ids[ask(opts, n)];
+        if (c == 6) return -1;
+        if (c == 0) {
+            run.visits++;
+            if (run.visits == 1) {
+                face(E_BLUSH);
+                say("", "La habitacion de Femme Soule: sabanas rojas, velas, tres cuadros torcidos.");
+                say("FEMME SOULE", "Curioso, Darling. Pasa, no muerdo... mucho.");
+            } else if (run.visits == 2) {
+                face(E_BLUSH);
+                say("", "Vuelves a su cuarto. Ella no pregunta por que.");
+                say("FEMME SOULE", "Me gusta que vuelvas. Hazlo mas seguido.");
+            } else {
+                return EN_LUSSURIA;
+            }
+        } else if (c == 1) {
+            int e = paintings();
+            if (e >= 0) return e;
+        } else if (c == 2) {
+            say("", "En un rincon oscuro algo susurra: un Alma Maldita atrapada en una botella.");
+            const char *o[2] = { "Tomar el alma", "Dejarla en paz" };
+            if (ask(o, 2) == 0) {
+                run.souls++;
+                char b[64];
+                siprintf(b, "Alma Maldita %d/3 en tu poder. Pesa mas de lo que parece.", run.souls);
+                say("", b);
+            } else {
+                say("", "La dejas. Los susurros te siguen un buen rato.");
+            }
+            run.corner[lvl - 1] = 1;
+        } else if (c == 3) {
+            run.silver = 1;
+            say("", "Bajo la barra, un cofre plateado. Dentro, una llave de plata fria.");
+        } else if (c == 4) {
+            run.gold = 1;
+            say("", "Entre botellas rotas, un cofre dorado. Dentro, una llave de oro tibia.");
+        } else if (c == 5) {
+            run.frag = 1;
+            say("", "Sobre un altar roto late un trozo de cristal: el Fragmento de la Diosa.");
+        }
+    }
+}
+
+// Despues del piso 4: puerta, cerrar el infierno o quedarse
+static int finale_choice(void) {
+    face(E_NEUTRAL);
+    say("FEMME SOULE", "Cuatro pisos. Hay una puerta... y un infierno que podrias cerrar. O puedes quedarte, Darling.");
+    for (;;) {
+        const char *o[4] = { "Salir por la puerta", "Cerrar el infierno", "Quedarme con ella", "Tengo miedo..." };
+        int c = ask(o, 4);
+        if (c == 0) {
+            if (!(run.silver && run.gold)) {
+                say("", "La puerta tiene dos cerraduras: plata y oro. Te faltan llaves.");
+                continue;
+            }
+            return run.souls >= 3 ? EN_COCYTUS : EN_RIVEDER;
+        }
+        if (c == 1) return (run.frag && run.silver && run.gold) ? EN_GODDESS : EN_BEHOLD;
+        if (c == 2) return EN_PARADISE;
+        return EN_BEHOLD;
+    }
+}
+
+static void ending(int id) {
+    music_play(MUS_BAR);
+    switch (id) {
+    case EN_PERDITION:
+        face(E_HAPPY);
+        say("", "La ultima vela se apaga. Ya no te queda nada con que volver.");
+        say("FEMME SOULE", "Te lo dije, Darling. De aqui nadie se va. Ahora eres mio... para siempre.");
+        break;
+    case EN_DARLING_DIED:
+        say("", "Tu pie resbala. El escalon se acaba antes de lo que creias.");
+        face(E_SAD);
+        say("FEMME SOULE", "...Darling? Darling, levantate. Esto no era parte del juego.");
+        break;
+    case EN_SELF_POLL:
+        say("", "Tu limite es cero. Ya no cabe ni una gota de ti mismo.");
+        face(E_CONFUSED);
+        say("FEMME SOULE", "Que desperdicio... te destruiste tu solito.");
+        break;
+    case EN_COCYTUS:
+        say("", "Cruzas la puerta con las tres Almas Malditas a cuestas.");
+        say("", "Pesan. Susurran. Una a una, te toman por dentro.");
+        say("", "El hielo del Cocito te recibe. No saliste del infierno: solo bajaste mas.");
+        break;
+    case EN_BEHOLD:
+        face(E_ANGRY);
+        say("", "Intentas cerrar el infierno con las manos vacias... o te acobardas a medio camino.");
+        say("FEMME SOULE", "Desear escapar no basta, Darling. El infierno esta dentro de ti.");
+        break;
+    case EN_PANDORA:
+        say("", "Los cuadros se alinean. Femme Soule aparece en cada uno, sonriendo distinto.");
+        say("", "La caja se abre. Lo que sale no tiene nombre.");
+        face(E_BLUSH);
+        say("FEMME SOULE", "No debiste mirar, Darling... pero me encanta que lo hicieras.");
+        break;
+    case EN_LUSSURIA:
+        face(E_BLUSH);
+        say("", "Otra noche en su cuarto. Las sabanas son tibias y huelen a rosas.");
+        say("", "No quieres levantarte. No quieres despertar.");
+        say("", "Y no lo haces.");
+        break;
+    case EN_RIVEDER:
+        say("", "Abres la puerta con las dos llaves. Afuera hay estrellas... y una realidad que te espera.");
+        face(E_BLUSH);
+        say("FEMME SOULE", "Puedes volver cuando quieras, Darling. Siempre habra un vaso para ti.");
+        say("", "No sabes si lo lograras. Pero sales.");
+        break;
+    case EN_GODDESS:
+        say("", "Cierras el infierno con el Fragmento de la Diosa. Duele. Pero ya no huyes.");
+        face(E_SAD);
+        say("FEMME SOULE", "Queria creer que solo yo podia salvarte. Me equivocaba.");
+        say("", "Tu alma es lo bastante fuerte para vivir sin ella.");
+        face(E_HAPPY);
+        say("FEMME SOULE", "Adios, Darling. Vive.");
+        break;
+    case EN_PARADISE:
+        say("", "Decides quedarte. Ya no hay alma en juego ni trampas.");
+        face(E_HAPPY);
+        say("FEMME SOULE", "Entonces brindemos, Darling. Sin deudas esta vez.");
+        say("", "Siguen bebiendo juntos. Por fin, el infierno es un buen lugar.");
+        break;
+    default: // EN_TOAST
+        say("", "Noventa y nueve duelos despues, el bar sigue en pie. Y tu tambien.");
+        face(E_BLUSH);
+        say("FEMME SOULE", "Gracias por existir, Darling. De verdad.");
+        face(E_HAPPY);
+        say("FEMME SOULE", "Brindo por el infierno... y por ti.");
+        break;
+    }
+    char t[64];
+    siprintf(t, "FINAL %s: %s", END_KIND[id], END_NAME[id]);
+    say("", t);
+
+    int isNew = sv.seen[id] == 0;
+    if (sv.seen[id] < 65535) sv.seen[id]++;
+    if (sv.plays < 65535) sv.plays++;
+    store_save();
+    if (isNew) {
+        char b[64];
+        siprintf(b, "FINAL NUEVO desbloqueado! (%d/%d)", endings_seen(), N_ENDINGS);
+        say("", b);
+        if (id == EN_PARADISE) say("", "Se desbloquea el modo 99 DUELOS en el menu.");
+    }
+    say("", "Pulsa A o toca la pantalla para volver al menu.");
+}
+
+static void campaign(void) {
+    start_run();
+    int fin = -1;
+    for (run.lvl = 1; run.lvl <= 4 && fin < 0; run.lvl++) {
+        music_play(MUS_BAR);
+        if (!shop_screen()) {
+            if (run.lvl == 1) return;   // volvio al menu
+            shot_type = 0;
+        }
+        level_intro(run.lvl);
+        fin = explore(run.lvl);
+        for (run.duel = 1; run.duel <= 3 && fin < 0; run.duel++) {
+            int r = duel();
+            if (r >= 0) fin = r;
+        }
+        if (fin < 0 && run.lvl < 4) say("", "Superas el piso y subes al siguiente...");
+    }
+    if (fin < 0) fin = finale_choice();
+    ending(fin);
+}
+
+static void secret_run(void) {
+    start_run();
+    secret_on = 1;
+    pact_ok = 0;
+    int won = 0;
+    while (won < 99) {
+        music_play(MUS_BAR);
+        if (won % 11 == 0) {
+            if (!shop_screen()) {
+                if (won == 0) break;
+                shot_type = 0;
+            }
+            if (won == 0) say("FEMME SOULE", "99 duelos, Darling. Si sobrevives, te dire algo que nunca dije.");
+        }
+        showdown = won;
+        int r = duel();
+        if (r == -2) break;
+        won++;
+    }
+    secret_on = 0;
+    if (won >= 99) ending(EN_TOAST);
+}
+
+// ---------------------------------------------------------------------
+// Fondos
+// ---------------------------------------------------------------------
+// Fondo del bar (fondo_bar.h, generado desde una imagen, 256x192 de 8 bits)
+static void load_bar_background(void) {
+    int bg = bgInit(3, BgType_Bmp8, BgSize_B8_256x256, 2, 0);
+    // El indice 255 lo usa la consola para el texto; el fondo usa 1..140
+    for (int i = 1; i < FONDO_BAR_COLORS; i++) BG_PALETTE[i] = fondo_bar_pal[i];
+    dmaCopy(fondo_bar_pix, bgGetGfxPtr(bg), sizeof(fondo_bar_pix));
+
+    // Capa del personaje: 128x128, centrada, paleta 141..250
+    char_bg = bgInit(2, BgType_Bmp8, BgSize_B8_128x128, 6, 0);
+    bgWrapOff(char_bg);
+    bgSetScroll(char_bg, -64, 0);
+    for (int i = 0; i < PERSONAJE_PAL_N; i++)
+        BG_PALETTE[PERSONAJE_PAL_START + i] = personaje_pal[i];
+
+    // Orden: texto (BG0) delante, personaje (BG2), fondo (BG3) detras
+    bgSetPriority(top.bgId, 0);
+    bgSetPriority(char_bg, 1);
+    bgSetPriority(bg, 2);
+    bgUpdate();
+    face(E_NEUTRAL);
+}
+
+// Pantalla inferior: consola (texto) delante, mesa de fondo y sprites en medio
+static void load_sub_background(void) {
+    sub_bg = bgInitSub(3, BgType_Bmp8, BgSize_B8_256x256, 2, 0);
+    for (int i = 1; i < SUB_BG_COLORS; i++) BG_PALETTE_SUB[i] = sub_bg_pal[i];
+    dmaCopy(sub_bg_pix, bgGetGfxPtr(sub_bg), sizeof(sub_bg_pix));
+    bgSetPriority(bottom.bgId, 0);
+    bgSetPriority(sub_bg, 3);
+    bgUpdate();
+}
+
+int main(void) {
+    videoSetMode(MODE_5_2D);
+    videoSetModeSub(MODE_5_2D);
+    vramSetBankA(VRAM_A_MAIN_BG);
+    vramSetBankC(VRAM_C_SUB_BG);
+    vramSetBankD(VRAM_D_SUB_SPRITE);
+    consoleInit(&top,    0, BgType_Text4bpp, BgSize_T_256x256, 1, 1, true,  true);
+    load_bar_background();
+    box_init();
+    consoleInit(&bottom, 0, BgType_Text4bpp, BgSize_T_256x256, 1, 1, false, true);
+    load_sub_background();
+    sprites_init();
+
+    audio_init();
+    music_play(MUS_BAR);
+    fat_ok = fatInitDefault();
+    load_save();
+    srand(time(NULL));
+    new_round();
+
+    for (;;) {
+        int m = menu_screen();
+        if (m == 3) secret_run();
+        else        campaign();
+        music_play(MUS_BAR);
     }
     return 0;
 }
