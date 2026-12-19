@@ -179,9 +179,17 @@ static void sprites_set(void) {
     }
 }
 
+// Toque nuevo en la pantalla tactil (px,py ya leidos). Ignora lecturas vacias (0,0).
+static bool touch_pressed(touchPosition *t) {
+    if (!(keysDown() & KEY_TOUCH)) return false;
+    touchRead(t);
+    return (t->px | t->py) != 0;
+}
+
 // Un fotograma: refresca sprites y espera al VBlank
 static void frame_sync(void) {
     sprites_set();
+    audio_update();
     swiWaitForVBlank();
     oamUpdate(&oamSub);
     anim_t++;
@@ -256,7 +264,7 @@ static void hide_dialog(void) {
 // Cambia la expresion del personaje (capa BG2)
 static void face(int e) {
     sfx_expression(e);   // voz de la expresion (neutral = silencio)
-    swiWaitForVBlank();
+    audio_update(); swiWaitForVBlank();
     dmaCopy(personaje_pix[e], bgGetGfxPtr(char_bg), 128 * 128);
 }
 
@@ -305,7 +313,7 @@ static void set_layout(int n) {
 }
 
 static void sub_redraw_bg(void) {
-    swiWaitForVBlank();
+    audio_update(); swiWaitForVBlank();
     dmaCopy(sub_bg_pix, bgGetGfxPtr(sub_bg), sizeof(sub_bg_pix));
 }
 
@@ -370,7 +378,7 @@ static int hit_glass(int px, int py) {
 
 static void render_game(void) {
     hide_dialog();
-    swiWaitForVBlank();
+    audio_update(); swiWaitForVBlank();
     set_layout(4);
     draw_button(0, 0);
     draw_button(1, drunk[0] >= 2 ? 0 : 1);
@@ -441,9 +449,8 @@ static int player_turn(void) {
         if (k & KEY_X) act = 2;
         if (k & KEY_Y) act = 3;
         if (k & KEY_B) act = 4;
-        if (k & KEY_TOUCH) {
-            touchPosition t;
-            touchRead(&t);
+        touchPosition t;
+        if (touch_pressed(&t)) {
             int g = hit_glass(t.px, t.py);
             if (g >= 0) {
                 if (g != cur) { cur = g; peekGlass = -1; peekMsg = ""; dirty = 1; }
@@ -634,9 +641,8 @@ static void wait_back(void) {
         scanKeys();
         u32 k = keysDown();
         if (k & (KEY_A | KEY_B)) return;
-        if (k & KEY_TOUCH) {
-            touchPosition t;
-            touchRead(&t);
+        touchPosition t;
+        if (touch_pressed(&t)) {
             if (hit_button(t.px, t.py) == 0) return;
         }
     }
@@ -707,9 +713,8 @@ static void show_gallery(void) {
             if (k & KEY_B) return;
             if (k & KEY_LEFT)  { page = (page + pages - 1) % pages; redo = 1; }
             if (k & KEY_RIGHT) { page = (page + 1) % pages; redo = 1; }
-            if (k & KEY_TOUCH) {
-                touchPosition t;
-                touchRead(&t);
+            touchPosition t;
+            if (touch_pressed(&t)) {
                 int b = hit_button(t.px, t.py);
                 if (b == 1) return;
                 if (b == 0) { page = (page + pages - 1) % pages; redo = 1; }
@@ -783,9 +788,8 @@ static int shop_screen(void) {
         if (k & KEY_RIGHT) { sel = (sel + 1) % 3; moved = 1; }
         if (k & KEY_B) return 0;
         if (k & KEY_A) act = sel;
-        if (k & KEY_TOUCH) {
-            touchPosition t;
-            touchRead(&t);
+        touchPosition t;
+        if (touch_pressed(&t)) {
             int b = hit_button(t.px, t.py);
             if (b >= 0) { if (b != sel) moved = 1; sel = b; act = b; }
         }
@@ -823,7 +827,8 @@ static int menu_screen(void) {
         {   // diagnostico (latido + teclas); se quita cuando todo funcione
             static const char hb[4] = { '|', '/', '-', '\\' };
             consoleSelect(&bottom);
-            iprintf("\x1b[23;0Hteclas:%04X  %c", (unsigned)keysHeld(), hb[(anim_t >> 3) & 3]);
+            touchPosition tt; touchRead(&tt);
+            iprintf("\x1b[23;0Hteclas:%04X %c t:%3d,%3d ", (unsigned)keysHeld(), hb[(anim_t >> 3) & 3], tt.px, tt.py);
         }
         int act = -1;
         if (k & KEY_LEFT)  { sel = (sel + 3) % 4; dirty = 1; }
@@ -835,9 +840,8 @@ static int menu_screen(void) {
             else { iprintf("\x1b[15;4HEncendiendo audio..."); audio_enable(); }
             redo = 1;
         }
-        if (k & KEY_TOUCH) {
-            touchPosition t;
-            touchRead(&t);
+        touchPosition t;
+        if (touch_pressed(&t)) {
             int b = hit_button(t.px, t.py);
             if (b >= 0) { sel = b; act = b; }
         }
@@ -873,7 +877,7 @@ static void draw_vbutton(int y, int h, int state) {
 }
 
 static void ask_draw(const char **opts, int n, int sel) {
-    swiWaitForVBlank();
+    audio_update(); swiWaitForVBlank();
     for (int i = 0; i < n; i++) draw_vbutton(4 + i * 38, 34, i == sel ? 2 : 0);
     consoleSelect(&bottom);
     consoleClear();
@@ -895,9 +899,8 @@ static int ask(const char **opts, int n) {
         if (k & KEY_UP)   { sel = (sel + n - 1) % n; ask_draw(opts, n, sel); }
         if (k & KEY_DOWN) { sel = (sel + 1) % n;     ask_draw(opts, n, sel); }
         if (k & KEY_A) return sel;
-        if (k & KEY_TOUCH) {
-            touchPosition t;
-            touchRead(&t);
+        touchPosition t;
+        if (touch_pressed(&t)) {
             int i = (t.py - 4) / 38;
             if (t.py >= 4 && i < n && (t.py - 4) % 38 < 34 && t.px >= 16 && t.px < 240) return i;
         }
