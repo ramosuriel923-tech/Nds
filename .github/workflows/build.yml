@@ -7,12 +7,23 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    container: devkitpro/devkitarm
+    container: skylyrac/blocksds:slim-latest
+    env:
+      BLOCKSDS: /opt/blocksds/core
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compilar
-        run: make
+      - name: Compilar con BlocksDS
+        run: |
+          mkdir -p source
+          cp main.c source/main.c
+          cat > Makefile.blocksds <<'EOF'
+          BLOCKSDS ?= /opt/blocksds/core
+          NAME := reflujo
+          include $(BLOCKSDS)/sys/default_makefiles/rom_arm9only/Makefile
+          EOF
+          sed -i 's/^          //' Makefile.blocksds
+          make -f Makefile.blocksds
 
       - name: Subir .nds
         uses: actions/upload-artifact@v4
