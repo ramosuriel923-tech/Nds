@@ -25,8 +25,8 @@ jobs:
             echo "BLOCKSDS := $BLOCKSDS"
             echo "NAME := reflujo"
             echo "GAME_TITLE := Reflujo"
-            echo "override LIBDIRS := $BLOCKSDS/libs/libnds $BLOCKSDS/libs/maxmod"
-            echo "override LIBS := -lmm9 -lnds9"
+            echo "LIBDIRS := $BLOCKSDS/libs/maxmod"
+            echo "LIBS := -lmm9 -lnds9"
             echo "include $BLOCKSDS/sys/default_makefiles/rom_arm9/Makefile"
           } > Makefile.blocksds
           cat Makefile.blocksds
