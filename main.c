@@ -317,15 +317,35 @@ static void rect(int x, int y, int w, int h, int c) {
         for (int xx = x / 2; xx < (x + w) / 2; xx++) vram[yy * 128 + xx] = v;
 }
 
-// estado: 0 normal, 1 bloqueado, 2 marcado
+// Colores extra de los botones (indices libres del fondo inferior)
+#define BC_SHEEN     109
+#define BC_SHEEN_SEL 110
+#define BC_SHEEN_OFF 111
+#define BC_GOLD      112
+
+// Panel estilo "neon del infierno": ciruela oscuro, borde neon, esquinas cortadas y adornos dorados.
+// estado: 0 normal (magenta), 1 bloqueado (gris), 2 marcado (dorado)
+static void panel(int x, int y, int w, int h, int state) {
+    static const u8 border[3] = { SUBC_LIGHT, SUBC_OFF_LIGHT, SUBC_SEL_LIGHT };
+    static const u8 fill[3]   = { SUBC_FACE,  SUBC_OFF_FACE,  SUBC_SEL_FACE };
+    static const u8 shade[3]  = { SUBC_DARK,  SUBC_OFF_DARK,  SUBC_SEL_DARK };
+    static const u8 sheen[3]  = { BC_SHEEN,   BC_SHEEN_OFF,   BC_SHEEN_SEL };
+    int b = border[state], f = fill[state], d = shade[state];
+    rect(x + 2, y, w - 4, h, b);               // borde con esquinas cortadas
+    rect(x, y + 2, w, h - 4, b);
+    rect(x + 2, y + 2, w - 4, h - 4, d);       // marco oscuro
+    rect(x + 4, y + 4, w - 8, h - 8, f);       // relleno
+    rect(x + 4, y + 4, w - 8, 3, sheen[state]); // brillo superior
+    if (state != 1) {                          // adornos dorados en las 4 esquinas
+        rect(x + 4,     y + 4,     2, 2, BC_GOLD);
+        rect(x + w - 6, y + 4,     2, 2, BC_GOLD);
+        rect(x + 4,     y + h - 6, 2, 2, BC_GOLD);
+        rect(x + w - 6, y + h - 6, 2, 2, BC_GOLD);
+    }
+}
+
 static void draw_button(int i, int state) {
-    static const u8 face_c[3]  = { SUBC_FACE,  SUBC_OFF_FACE,  SUBC_SEL_FACE };
-    static const u8 light_c[3] = { SUBC_LIGHT, SUBC_OFF_LIGHT, SUBC_SEL_LIGHT };
-    static const u8 dark_c[3]  = { SUBC_DARK,  SUBC_OFF_DARK,  SUBC_SEL_DARK };
-    int x = btn_x[i], w = btn_w;
-    rect(x, BTN_Y, w, BTN_H, dark_c[state]);
-    rect(x, BTN_Y, w - 2, BTN_H - 2, light_c[state]);
-    rect(x + 2, BTN_Y + 2, w - 4, BTN_H - 4, face_c[state]);
+    panel(btn_x[i], BTN_Y, btn_w, BTN_H, state);
 }
 
 static void label(int slot, int row, const char *s) {
@@ -800,11 +820,21 @@ static int menu_screen(void) {
         frame_sync();
         scanKeys();
         u32 k = keysDown();
+        {   // diagnostico (latido + teclas); se quita cuando todo funcione
+            static const char hb[4] = { '|', '/', '-', '\\' };
+            consoleSelect(&bottom);
+            iprintf("\x1b[23;0Hteclas:%04X  %c", (unsigned)keysHeld(), hb[(anim_t >> 3) & 3]);
+        }
         int act = -1;
         if (k & KEY_LEFT)  { sel = (sel + 3) % 4; dirty = 1; }
         if (k & KEY_RIGHT) { sel = (sel + 1) % 4; dirty = 1; }
         if (k & KEY_A) act = sel;
-        if (k & KEY_SELECT) { if (audio_on) audio_disable(); else audio_enable(); redo = 1; }
+        if (k & KEY_SELECT) {
+            consoleSelect(&bottom);
+            if (audio_on) audio_disable();
+            else { iprintf("\x1b[15;4HEncendiendo audio..."); audio_enable(); }
+            redo = 1;
+        }
         if (k & KEY_TOUCH) {
             touchPosition t;
             touchRead(&t);
@@ -839,12 +869,7 @@ static void add_coins(int n) {
 
 // Menu de opciones vertical en la pantalla tactil (hasta 5). Devuelve el indice elegido.
 static void draw_vbutton(int y, int h, int state) {
-    static const u8 face_c[3]  = { SUBC_FACE,  SUBC_OFF_FACE,  SUBC_SEL_FACE };
-    static const u8 light_c[3] = { SUBC_LIGHT, SUBC_OFF_LIGHT, SUBC_SEL_LIGHT };
-    static const u8 dark_c[3]  = { SUBC_DARK,  SUBC_OFF_DARK,  SUBC_SEL_DARK };
-    rect(16, y, 224, h, dark_c[state]);
-    rect(16, y, 222, h - 2, light_c[state]);
-    rect(18, y + 2, 220, h - 4, face_c[state]);
+    panel(16, y, 224, h, state);
 }
 
 static void ask_draw(const char **opts, int n, int sel) {
@@ -1278,6 +1303,21 @@ static void load_bar_background(void) {
 static void load_sub_background(void) {
     sub_bg = bgInitSub(3, BgType_Bmp8, BgSize_B8_256x256, 2, 0);
     for (int i = 1; i < SUB_BG_COLORS; i++) BG_PALETTE_SUB[i] = sub_bg_pal[i];
+    // Paleta de los botones: ciruela oscuro + neon magenta + dorado (como el resto del juego)
+    BG_PALETTE_SUB[SUBC_FACE]      = RGB15(6, 2, 7);
+    BG_PALETTE_SUB[SUBC_LIGHT]     = RGB15(28, 6, 21);
+    BG_PALETTE_SUB[SUBC_DARK]      = RGB15(2, 0, 3);
+    BG_PALETTE_SUB[SUBC_OFF_FACE]  = RGB15(4, 3, 5);
+    BG_PALETTE_SUB[SUBC_OFF_LIGHT] = RGB15(10, 9, 12);
+    BG_PALETTE_SUB[SUBC_OFF_DARK]  = RGB15(2, 1, 2);
+    BG_PALETTE_SUB[SUBC_SEL_FACE]  = RGB15(11, 3, 10);
+    BG_PALETTE_SUB[SUBC_SEL_LIGHT] = RGB15(31, 26, 10);
+    BG_PALETTE_SUB[SUBC_SEL_DARK]  = RGB15(13, 7, 1);
+    BG_PALETTE_SUB[BC_SHEEN]       = RGB15(9, 3, 11);
+    BG_PALETTE_SUB[BC_SHEEN_SEL]   = RGB15(17, 6, 15);
+    BG_PALETTE_SUB[BC_SHEEN_OFF]   = RGB15(6, 5, 7);
+    BG_PALETTE_SUB[BC_GOLD]        = RGB15(31, 24, 8);
+    BG_PALETTE_SUB[255]            = RGB15(31, 29, 22);   // texto de la consola: crema dorado
     dmaCopy(sub_bg_pix, bgGetGfxPtr(sub_bg), sizeof(sub_bg_pix));
     bgSetPriority(bottom.bgId, 0);
     bgSetPriority(sub_bg, 3);
