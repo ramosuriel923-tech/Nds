@@ -5,7 +5,7 @@
 // Pantalla superior: personaje + caja de dialogo.
 // Pantalla inferior (tactil): la mesa con los vasos (sprites), ebriedad y botones.
 // Controles: Izq/Der o tocar un vaso = elegir; A o BEBER = beber;
-//            X o ESPIAR = espiar; Y o EMPUJON = empujon.
+//            X o ESPIAR = espiar; Y o AGUA = bajar ebriedad.
 
 #include <nds.h>
 #include <fat.h>
@@ -17,7 +17,7 @@
 #include "fondo_bar.h"
 #include "personaje.h"
 #include "ui_sub.h"
-#include "audio.h"
+#include "mano.h"
 
 // BlocksDS (picolibc) no trae iprintf/siprintf: usamos las normales
 #ifndef iprintf
@@ -27,8 +27,8 @@
 #define siprintf sprintf
 #endif
 
-#define GLASSES 6
-#define MAX_DRUNK 6
+#define GLASSES 3
+#define MAX_DRUNK 12
 #define N_ENDINGS 11
 #define START_COINS 3
 #define MAX_COINS 999
@@ -38,17 +38,17 @@ static int maxd = MAX_DRUNK;
 #define LIMIT(w) ((w) == 0 ? maxd : MAX_DRUNK)
 
 // Tipos de chupito: cuanto sube la ebriedad por trago (para los dos), precio y premio por ganar
-typedef struct { const char *name; int dose, price, reward; } Shot;
+typedef struct { const char *name; int dose, price, reward, lo; } Shot;   // dose = alcohol maximo del vaso, lo = minimo
 static const Shot SHOTS[3] = {
-    { "SUAVE",  1, 0, 2 },
-    { "FUERTE", 3, 3, 4 },
-    { "BRUTAL", 5, 5, 7 },
+    { "SUAVE",  3, 0, 2, 1 },
+    { "FUERTE", 5, 3, 4, 1 },
+    { "BRUTAL", 6, 5, 7, 2 },
 };
 static int shot_type;        // tipo elegido en la tienda
 
 // geometria de la pantalla inferior
 #define GLASS_Y 72
-#define GLASS_X(i) (8 + 40 * (i))
+#define GLASS_X(i) (24 + 80 * (i))
 #define BTN_Y 136
 #define BTN_H 40
 
@@ -56,7 +56,9 @@ static PrintConsole top, bottom;
 static int glass[GLASSES];   // 1 = sigue en la mesa
 static int flying[GLASSES];  // 1 = el vaso esta volando hacia quien lo bebe
 static int fly_dy[GLASSES];
-static int lethal;           // indice del vaso letal
+static int abv[GLASSES];     // alcohol real de cada vaso (barajado cada turno)
+static int revealed[GLASSES];// 1 = el jugador ya vio lo que hay en ese vaso
+static int shown[GLASSES];   // lo que ve (si esta muy borracho puede equivocarse)
 static int drunk[2];         // 0 = tu, 1 = ella
 static int cur;              // cursor
 static const char *peekMsg = "";
@@ -66,11 +68,11 @@ static int dirty;
 static int scr_mode;         // 0 partida, 1 menu (vasos de adorno), 2 otras pantallas
 static int anim_t;
 
-enum { E_NEUTRAL, E_HAPPY, E_BLUSH, E_ANGRY, E_SAD, E_CONFUSED };
 static int char_bg;
+static int face_cur, face_frame, face_tick;
 static int sub_bg;
 
-enum { R_CONTINUE = 0, R_YOU_DIE, R_SHE_DIES, R_YOU_PASS_OUT, R_SHE_PASSES_OUT, R_SELF_POLL };
+enum { R_CONTINUE = 0, R_YOU_DIE, R_SHE_DIES, R_YOU_PASS_OUT, R_SHE_PASSES_OUT, R_SELF_POLL, R_DRAW };
 
 // Los 11 finales (indice = posicion en el guardado)
 enum { EN_PERDITION, EN_DARLING_DIED, EN_SELF_POLL, EN_COCYTUS, EN_BEHOLD, EN_PANDORA, EN_LUSSURIA,
@@ -128,8 +130,22 @@ static int endings_seen(void) {
 // ---------------------------------------------------------------------
 static u16 *gfx_glass[10];
 static u16 *gfx_small[4];
+static u16 *gfx_bar[10];     // vasos sobre la barra (pantalla superior)
+static u16 *gfx_hand[2];
+static int hand_on, hand_y;
 
 static void sprites_init(void) {
+    oamInit(&oamMain, SpriteMapping_1D_32, false);
+    dmaCopy(spr_pal, SPRITE_PALETTE, sizeof(spr_pal));
+    for (int i = 0; i < 8; i++) SPRITE_PALETTE[200 + i] = mano_pal[i];
+    for (int i = 0; i < 10; i++) {
+        gfx_bar[i] = oamAllocateGfx(&oamMain, SpriteSize_32x32, SpriteColorFormat_256Color);
+        dmaCopy(spr_glass[i], gfx_bar[i], 1024);
+    }
+    for (int i = 0; i < 2; i++) {
+        gfx_hand[i] = oamAllocateGfx(&oamMain, SpriteSize_64x64, SpriteColorFormat_256Color);
+        dmaCopy(mano_pix[i], gfx_hand[i], 64 * 64);
+    }
     oamInit(&oamSub, SpriteMapping_1D_32, false);
     dmaCopy(spr_pal, SPRITE_PALETTE_SUB, sizeof(spr_pal));
     for (int i = 0; i < 10; i++) {
@@ -150,6 +166,14 @@ static int remaining(void) {
 
 // Coloca todos los sprites segun el estado (se manda a pantalla con oamUpdate)
 static void sprites_set(void) {
+    for (int i = 0; i < 2; i++) {      // mano en primera persona
+        oamSet(&oamMain, i, 168, hand_y + 64 * i, 0, 0, SpriteSize_64x64, SpriteColorFormat_256Color,
+               gfx_hand[i], -1, false, !hand_on || hand_y + 64 * i >= 192, false, false, false);
+    }
+    for (int i = 0; i < GLASSES; i++) { // los 3 vasos sobre la barra
+        oamSet(&oamMain, 2 + i, 72 + 40 * i, 70, 1, 0, SpriteSize_32x32, SpriteColorFormat_256Color,
+               gfx_bar[shot_type * 3], -1, false, !(scr_mode == 0 && glass[i]), false, false, false);
+    }
     for (int i = 0; i < GLASSES; i++) {
         int visible = (scr_mode != 2) && (glass[i] || flying[i]);
         int base = shot_type * 3;
@@ -158,9 +182,11 @@ static void sprites_set(void) {
         if (scr_mode == 0 && i == cur && glass[i]) {
             frame = base + 1;
             y -= 6;
-            if (peekGlass == i) frame = peekLethal ? 9 : base + 2;
+            if (revealed[i]) frame = base + 2;
         } else if (flying[i]) {
             frame = base + 1;
+        } else if (scr_mode == 0 && glass[i] && revealed[i]) {
+            frame = base + 2;
         }
         oamSet(&oamSub, i, GLASS_X(i), y, 1, 0, SpriteSize_32x32, SpriteColorFormat_256Color,
                gfx_glass[frame], -1, false, !visible, false, false, false);
@@ -172,7 +198,7 @@ static void sprites_set(void) {
     for (int who = 0; who < 2; who++) {
         for (int i = 0; i < MAX_DRUNK; i++) {
             int frame = drunk[who] > i ? (who == 0 ? 1 : 2) : 3;
-            oamSet(&oamSub, 7 + who * MAX_DRUNK + i, 40 + 18 * i, who == 0 ? 4 : 22, 1, 0,
+            oamSet(&oamSub, 7 + who * MAX_DRUNK + i, 40 + 16 * i, who == 0 ? 4 : 22, 1, 0,
                    SpriteSize_16x16, SpriteColorFormat_256Color, gfx_small[frame], -1,
                    false, (scr_mode != 0 || i >= LIMIT(who)), false, false, false);
         }
@@ -186,12 +212,30 @@ static bool touch_pressed(touchPosition *t) {
     return (t->px | t->py) != 0;
 }
 
+// Descomprime un cuadro (LZ77, BIOS) en RAM y lo copia a la VRAM
+static void face_blit(void) {
+    static u8 buf[128 * 128] __attribute__((aligned(32)));
+    swiDecompressLZSSWram(personaje_lz[face_cur][face_frame], buf);
+    memset(buf + 96 * 128, 0, 32 * 128);   // la barra tapa lo de abajo
+    DC_FlushRange(buf, sizeof buf);
+    dmaCopy(buf, bgGetGfxPtr(char_bg), sizeof buf);
+}
+
+// Avanza la animacion del personaje (llamar justo despues del VBlank)
+static void face_animate(void) {
+    if (++face_tick < personaje_delay[face_cur]) return;
+    face_tick = 0;
+    face_frame = (face_frame + 1) % PERSONAJE_FRAMES;
+    face_blit();
+}
+
 // Un fotograma: refresca sprites y espera al VBlank
 static void frame_sync(void) {
     sprites_set();
-    audio_update();
     swiWaitForVBlank();
     oamUpdate(&oamSub);
+    oamUpdate(&oamMain);
+    face_animate();
     anim_t++;
 }
 
@@ -263,9 +307,9 @@ static void hide_dialog(void) {
 
 // Cambia la expresion del personaje (capa BG2)
 static void face(int e) {
-    sfx_expression(e);   // voz de la expresion (neutral = silencio)
-    audio_update(); swiWaitForVBlank();
-    dmaCopy(personaje_pix[e], bgGetGfxPtr(char_bg), 128 * 128);
+    face_cur = e; face_frame = 0; face_tick = 0;
+    swiWaitForVBlank();
+    face_blit();
 }
 
 static void wait_confirm(void) {
@@ -276,11 +320,32 @@ static void wait_confirm(void) {
     }
 }
 
+// Marcador de ebriedad arriba a la derecha
+static void hud(void) {
+    if (scr_mode != 0) return;
+    consoleSelect(&top);
+    iprintf("\x1b[1;26HEL TU");
+    iprintf("\x1b[3;26H%2d %2d", drunk[1], drunk[0]);
+}
+
+// La mano levanta el vaso y se lo lleva a la boca
+static void hand_drink(void) {
+    hide_dialog();
+    hand_on = 1;
+    for (hand_y = 192; hand_y > 64; hand_y -= 8) frame_sync();
+    for (int f = 0; f < 30; f++) frame_sync();
+    for (; hand_y < 192; hand_y += 10) frame_sync();
+    hand_on = 0;
+    frame_sync();
+}
+
 #define LINE_W 29
 static void say(const char *who, const char *txt) {
     box_set(who[0] ? BOX_DIALOG : BOX_NARR);
     consoleSelect(&top);
     consoleClear();
+    hud();
+    consoleSelect(&top);
     if (who[0]) iprintf("\x1b[14;2H%s", who);
     int row = 16, col = 0;
     iprintf("\x1b[%d;2H", row);
@@ -313,7 +378,7 @@ static void set_layout(int n) {
 }
 
 static void sub_redraw_bg(void) {
-    audio_update(); swiWaitForVBlank();
+    swiWaitForVBlank();
     dmaCopy(sub_bg_pix, bgGetGfxPtr(sub_bg), sizeof(sub_bg_pix));
 }
 
@@ -376,9 +441,12 @@ static int hit_glass(int px, int py) {
     return -1;
 }
 
+static const char *DRINK_NAME[7] = { "", "Cerveza", "Vino", "Ron", "Absenta", "Brasa infernal", "Sangre demonio" };
+
 static void render_game(void) {
     hide_dialog();
-    audio_update(); swiWaitForVBlank();
+    hud();
+    swiWaitForVBlank();
     set_layout(4);
     draw_button(0, 0);
     draw_button(1, drunk[0] >= 2 ? 0 : 1);
@@ -390,21 +458,24 @@ static void render_game(void) {
     iprintf("\x1b[1;1HTU");
     iprintf("\x1b[3;1HELLA");
     iprintf("\x1b[1;21H%d/%d", drunk[0], maxd);
-    iprintf("\x1b[3;21H%d/%d", drunk[1], MAX_DRUNK);
-    iprintf("\x1b[2;22H%s +%d", SHOTS[shot_type].name, SHOTS[shot_type].dose);
+    iprintf("\x1b[3;21H%d/%d", drunk[1], LIMIT(1));
+    iprintf("\x1b[2;22H%s %d-%d", SHOTS[shot_type].name, SHOTS[shot_type].lo, SHOTS[shot_type].dose);
     char buf[16];
     label(0, 18, "BEBER");
     siprintf(buf, "vaso %d", cur + 1);
     label(0, 20, buf);
     label(1, 18, "ESPIAR");
     label(1, 20, drunk[0] >= 2 ? "+1 ebr." : "ebr. 2");
-    label(2, 18, "EMPUJON");
-    label(2, 20, drunk[0] >= 3 ? "+2 ebr." : "ebr. 3");
+    label(2, 18, "AGUA");
+    label(2, 20, drunk[0] >= 3 ? "-2 ebr." : "ebr. 3");
     label(3, 18, "PACTO");
-    label(3, 20, "-1 lim.");
+    label(3, 20, "ver todo");
     if (secret_on) iprintf("\x1b[4;21HDUELO %d/99", showdown + 1);
     else           iprintf("\x1b[4;21HPISO %d D%d/3", run.lvl, run.duel);
     iprintf("\x1b[5;21HVELAS %d", run.candles);
+    for (int i = 0; i < GLASSES; i++)
+        if (revealed[i] && glass[i])
+            iprintf("\x1b[%d;2HVaso %d: %s +%d", 11 + i, i + 1, DRINK_NAME[shown[i]], shown[i]);
     if (peekMsg[0]) iprintf("\x1b[15;2H%s", peekMsg);
     iprintf("\x1b[22;3HToca un vaso o usa la cruz");
 }
@@ -416,24 +487,44 @@ static void move_cursor(int dir) {
     }
 }
 
-// Alguien bebe el vaso g. who: 0 = tu, 1 = ella
-static int drink(int who, int g) {
+// Cada turno: 3 bebidas distintas barajadas en 3 vasos
+static void deal_glasses(void) {
+    int pool[8], n = 0;
+    for (int v = SHOTS[shot_type].lo; v <= SHOTS[shot_type].dose; v++) pool[n++] = v;
+    for (int i = n - 1; i > 0; i--) { int j = rand() % (i + 1); int t = pool[i]; pool[i] = pool[j]; pool[j] = t; }
+    for (int i = 0; i < GLASSES; i++) {
+        abv[i] = pool[i]; shown[i] = pool[i];
+        glass[i] = 1; flying[i] = 0; fly_dy[i] = 0; revealed[i] = 0;
+    }
+    cur = 0;
+    peekMsg = "";
+}
+
+// Mostrar el contenido de un vaso (borracho puede mentir: honest = 0)
+static void reveal(int g, int honest) {
+    int v = abv[g];
+    if (!honest) { v += (rand() & 1) ? 1 : -1; if (v < 1) v = 2; if (v > 6) v = 5; }
+    shown[g] = v;
+    revealed[g] = 1;
+}
+
+static void sip(int who, int g) {
     glass[g] = 0;
     flying[g] = 1;
-    peekMsg = "";
-    peekGlass = -1;
-    if (g == lethal) return who == 0 ? R_YOU_DIE : R_SHE_DIES;
-    drunk[who] += SHOTS[shot_type].dose;
-    if (drunk[who] >= LIMIT(who)) return who == 0 ? R_YOU_PASS_OUT : R_SHE_PASSES_OUT;
-    return R_CONTINUE;
+    drunk[who] += abv[g];
 }
 
-static int pick_random_glass(void) {
-    int g;
-    do { g = rand() % GLASSES; } while (!glass[g]);
-    return g;
+// Ella elige entre los vasos que quedan; cerca del limite busca el mas flojo
+static int pick_demon_glass(void) {
+    int c[GLASSES], n = 0;
+    for (int i = 0; i < GLASSES; i++) if (glass[i]) c[n++] = i;
+    int best = c[0];
+    for (int k = 1; k < n; k++) if (abv[c[k]] < abv[best]) best = c[k];
+    if (drunk[1] + 3 >= LIMIT(1) && rand() % 100 < 70) return best;
+    return c[rand() % n];
 }
 
+// Un turno completo: eliges vaso, ella elige otro, beben los dos, se comprueba quien cae.
 static int player_turn(void) {
     dirty = 1;
     for (;;) {
@@ -441,10 +532,10 @@ static int player_turn(void) {
         frame_sync();
         scanKeys();
         u32 k = keysDown();
-        int act = 0; // 1 beber, 2 espiar, 3 empujon
+        int act = 0; // 1 beber, 2 espiar, 3 agua, 4 pacto
 
-        if (k & KEY_LEFT)  { move_cursor(-1); peekGlass = -1; peekMsg = ""; dirty = 1; }
-        if (k & KEY_RIGHT) { move_cursor(1);  peekGlass = -1; peekMsg = ""; dirty = 1; }
+        if (k & KEY_LEFT)  { move_cursor(-1); dirty = 1; }
+        if (k & KEY_RIGHT) { move_cursor(1);  dirty = 1; }
         if (k & KEY_A) act = 1;
         if (k & KEY_X) act = 2;
         if (k & KEY_Y) act = 3;
@@ -453,7 +544,7 @@ static int player_turn(void) {
         if (touch_pressed(&t)) {
             int g = hit_glass(t.px, t.py);
             if (g >= 0) {
-                if (g != cur) { cur = g; peekGlass = -1; peekMsg = ""; dirty = 1; }
+                if (g != cur) { cur = g; dirty = 1; }
             } else {
                 int b = hit_button(t.px, t.py);
                 if (b == 0) act = 1;
@@ -463,119 +554,87 @@ static int player_turn(void) {
             }
         }
 
-        if (act == 4) {
+        if (act == 4) {   // PACTO: ves los tres vasos, pero baja tu limite
             if (!pact_ok) { peekMsg = "El pacto no vale aqui."; dirty = 1; continue; }
             maxd--;
             if (maxd <= 0) {
                 say("TU", "Firmas otro pacto. Tu limite llega a cero y tu cuerpo ya no es tuyo.");
                 return R_SELF_POLL;
             }
-            cur = lethal;
-            peekGlass = lethal;
-            peekLethal = 1;
-            peekMsg = "Pacto: ves el vaso letal.";
+            for (int i = 0; i < GLASSES; i++) reveal(i, 1);
             dirty = 1;
-            say("TU", "Firmas un pacto con la oscuridad. Ves el vaso maldito... pero tu limite baja.");
+            say("TU", "Firmas un pacto con la oscuridad. Ves lo que hay en cada vaso... pero tu limite baja.");
             if (drunk[0] >= maxd) {
                 say("TU", "Tu cuerpo ya no aguanta ni lo que habias bebido...");
                 return R_YOU_PASS_OUT;
             }
             continue;
         }
-        if (act == 1) {
-            int g = cur;
-            char buf[64];
-            siprintf(buf, "Tomas el vaso %d y te lo bebes de un trago...", g + 1);
-            say("TU", buf);
-            int r = drink(0, g);
-            glass_fly(g, +1);
-            if (r == R_CONTINUE) {
-                face(E_BLUSH);
-                say("FEMME SOULE", "Hmm. Limpio. Que aburrido... y que adorable.");
-                move_cursor(1);
-            }
-            return r;
-        }
-        if (act == 2) {
+        if (act == 2) {   // ESPIAR: oler un vaso (+1 ebriedad)
             if (drunk[0] < 2) { peekMsg = "Aun estas muy sobrio."; dirty = 1; continue; }
             drunk[0]++;
             if (drunk[0] >= maxd) {
                 say("TU", "El mundo da vueltas. El bar se inclina. Todo se apaga...");
                 return R_YOU_PASS_OUT;
             }
-            int lies = (drunk[0] >= 4) && (rand() % 100 < 30); // ebrio = vision poco fiable
-            int isLethal = (cur == lethal) ^ lies;
-            peekGlass = cur;
-            peekLethal = isLethal;
-            peekMsg = isLethal ? "Huele a azufre... (letal?)" : "Huele dulce... (segura?)";
+            int honest = !((drunk[0] >= 6) && (rand() % 100 < 30));   // muy ebrio = vision poco fiable
+            reveal(cur, honest);
             dirty = 1;
             say("TU", "Entrecierras los ojos y hueles el vaso...");
             continue;
         }
-        if (act == 3) {
+        if (act == 3) {   // AGUA: bajas 2 de ebriedad, pierdes 1 de limite
             if (drunk[0] < 3) { peekMsg = "Necesitas mas valor liquido."; dirty = 1; continue; }
-            drunk[0] += 2;
+            drunk[0] -= 2;
+            maxd--;
+            if (maxd <= 0) {
+                say("TU", "Tu limite se agota. Tu cuerpo ya no es tuyo.");
+                return R_SELF_POLL;
+            }
+            dirty = 1;
+            say("TU", "Te echas agua fria y vomitas un poco. Mejor... pero tu cuerpo cobra su precio.");
             if (drunk[0] >= maxd) {
-                say("TU", "Intentas moverte rapido... y el suelo te recibe de cara.");
+                say("TU", "Tu limite bajo y ya no llegas a donde estabas...");
                 return R_YOU_PASS_OUT;
             }
+            continue;
+        }
+        if (act == 1) {   // BEBER
             int g = cur;
-            say("TU", "!Empujon! Deslizas el vaso hasta los labios de Mirella.");
-            face(E_CONFUSED);
-            say("FEMME SOULE", "?!  Oye, eso es trampa... me encanta.");
-            int r = drink(1, g);
-            glass_fly(g, -1);
-            if (r == R_CONTINUE) {
-                face(E_HAPPY);
-                say("FEMME SOULE", "Ja. Tuviste suerte, cielo. Solo eso.");
-                move_cursor(1);
+            char buf[80];
+            siprintf(buf, "Vaso %d: %s (+%d).", g + 1, DRINK_NAME[abv[g]], abv[g]);
+            say("TU", buf);
+            sip(0, g);
+            glass_fly(g, +1);
+            hand_drink();
+            if (drunk[0] < maxd) {
+                face(E_PLEASED);
+                say("FEMME SOULE", "Mmm... asi me gusta, Darling. Hasta el fondo.");
             }
-            return r;
+
+            int dg = pick_demon_glass();
+            siprintf(buf, "Yo tomo el vaso %d: %s (+%d).", dg + 1, DRINK_NAME[abv[dg]], abv[dg]);
+            face(E_SERVE);
+            say("FEMME SOULE", buf);
+            face(drunk[1] + abv[dg] >= 8 ? E_SICK : E_DRINK);
+            sip(1, dg);
+            glass_fly(dg, -1);
+
+            int pf = drunk[0] >= maxd, df = drunk[1] >= LIMIT(1);
+            if (pf && df) return R_DRAW;
+            if (pf) return R_YOU_PASS_OUT;
+            if (df) return R_SHE_PASSES_OUT;
+            face(drunk[1] >= 8 ? E_BLUSH : drunk[1] >= 4 ? E_EXCITED : E_FLIRT);
+            say("FEMME SOULE", "Todavia en pie? Que adorable. Otra ronda de vasos.");
+            deal_glasses();
+            return R_CONTINUE;
         }
     }
-}
-
-static int demon_turn(void) {
-    render_game();
-    int g = pick_random_glass();
-    if (remaining() > 1 && g == lethal) g = pick_random_glass(); // ella es lista
-
-    if (drunk[1] >= 3 && rand() % 5 == 0) {
-        int t = pick_random_glass();
-        char buf[64];
-        siprintf(buf, "Truco: Empujon. Vaso %d, para ti, cielo.", t + 1);
-        face(E_HAPPY);
-        say("FEMME SOULE", buf);
-        drunk[1]++;
-        int r = drink(0, t);
-        glass_fly(t, +1);
-        if (r == R_CONTINUE) {
-            say("TU", "Tragas con dificultad. Sigues vivo.");
-            if (!glass[cur]) move_cursor(1);
-        }
-        return r;
-    }
-
-    char buf[64];
-    siprintf(buf, "Mi turno. El vaso %d... salud.", g + 1);
-    face(E_NEUTRAL);
-    say("FEMME SOULE", buf);
-    int r = drink(1, g);
-    glass_fly(g, -1);
-    if (r == R_CONTINUE) {
-        say("FEMME SOULE", "Mmm. Todavia no. Tu turno.");
-        if (!glass[cur]) move_cursor(1);
-    }
-    return r;
 }
 
 static void new_round(void) {
-    for (int i = 0; i < GLASSES; i++) { glass[i] = 1; flying[i] = 0; fly_dy[i] = 0; }
-    lethal = rand() % GLASSES;
     drunk[0] = drunk[1] = 0;
-    cur = 0;
-    peekMsg = "";
-    peekGlass = -1;
+    deal_glasses();
 }
 
 // ---------------------------------------------------------------------
@@ -607,7 +666,6 @@ static void title_top(void) {
     iprintf("\x1b[4;9HR E F L U J O");
     iprintf("\x1b[6;5HRuleta rusa en el infierno");
     iprintf("\x1b[8;9HFinales: %d/%d", endings_seen(), N_ENDINGS);
-    iprintf("\x1b[10;6HSELECT: sonido %s", audio_on ? "SI" : "NO");
 }
 
 static void ui_menu(int sel) {
@@ -654,20 +712,21 @@ static void show_howto(void) {
     consoleSelect(&top);
     consoleClear();
     iprintf("\x1b[1;11HCOMO JUGAR");
-    iprintf("\x1b[3;2HHay 6 vasos y 1 esta maldito.");
-    iprintf("\x1b[4;2HBeben por turnos, tu y ella.");
-    iprintf("\x1b[5;2HBeber el maldito = pierdes.");
-    iprintf("\x1b[6;2HCada vaso limpio te embriaga.");
-    iprintf("\x1b[7;2HA 6 de ebriedad te desmayas.");
-    iprintf("\x1b[9;2HESPIAR (ebr. 2): oler un vaso.");
-    iprintf("\x1b[10;2H  Muy borracho, puedes fallar.");
-    iprintf("\x1b[11;2HEMPUJON (ebr. 3): ella bebe.");
-    iprintf("\x1b[13;2HToca un vaso o usa la cruz.");
-    iprintf("\x1b[14;2HA o toque en BEBER para beber.");
-    iprintf("\x1b[15;2HPACTO (B): ves el vaso letal,");
-    iprintf("\x1b[16;2H  pero baja tu limite de ebriedad.");
-    iprintf("\x1b[18;2HArte: Cute Maid Portrait,");
-    iprintf("\x1b[19;2Hde Jupiter's Daughter (edit.)");
+    iprintf("\x1b[3;2HCada turno: 3 vasos con bebidas");
+    iprintf("\x1b[4;2Hdistintas, mezcladas y ocultas.");
+    iprintf("\x1b[5;2HTu eliges uno, ella otro. Beben");
+    iprintf("\x1b[6;2Hlos dos y sube la ebriedad.");
+    iprintf("\x1b[7;2HQuien llega a su limite pierde.");
+    iprintf("\x1b[8;2HSi caen a la vez: empate.");
+    iprintf("\x1b[10;2HESPIAR (ebr. 2): oler un vaso.");
+    iprintf("\x1b[11;2H  Muy borracho, puedes fallar.");
+    iprintf("\x1b[12;2HAGUA (ebr. 3): bajas 2 de ebr.,");
+    iprintf("\x1b[13;2H  pero pierdes 1 de limite.");
+    iprintf("\x1b[14;2HPACTO (B): ves los 3 vasos,");
+    iprintf("\x1b[15;2H  pero baja tu limite.");
+    iprintf("\x1b[16;2HToca un vaso o usa la cruz; A bebe.");
+    iprintf("\x1b[18;2HFemme Soule:");
+    iprintf("\x1b[19;2HDrunken Goddess Reflux");
     wait_back();
 }
 
@@ -737,8 +796,8 @@ static void shop_draw(int sel, const char *msg) {
     char buf[16];
     for (int i = 0; i < 3; i++) {
         label(i, 18, SHOTS[i].name);
-        if (SHOTS[i].price == 0) siprintf(buf, "+%d gratis", SHOTS[i].dose);
-        else                     siprintf(buf, "+%d  %d mon", SHOTS[i].dose, SHOTS[i].price);
+        if (SHOTS[i].price == 0) siprintf(buf, "%d-%d gratis", SHOTS[i].lo, SHOTS[i].dose);
+        else                     siprintf(buf, "%d-%d  %d mon", SHOTS[i].lo, SHOTS[i].dose, SHOTS[i].price);
         label(i, 20, buf);
     }
     if (msg[0]) iprintf("\x1b[15;2H%s", msg);
@@ -748,22 +807,22 @@ static void shop_draw(int sel, const char *msg) {
     consoleClear();
     iprintf("\x1b[1;7HTIENDA DE CHUPITOS");
     iprintf("\x1b[3;2HMonedas: %d", sv.coins);
-    iprintf("\x1b[5;2H%s: +%d ebriedad por trago", SHOTS[sel].name, SHOTS[sel].dose);
+    iprintf("\x1b[5;2H%s: vasos de %d a %d de alcohol", SHOTS[sel].name, SHOTS[sel].lo, SHOTS[sel].dose);
     iprintf("\x1b[6;2H(vale para ti y para ella)");
     switch (sel) {
     case 0:
         iprintf("\x1b[9;2HSeguro pero lento: tardas en");
-        iprintf("\x1b[10;2Hdesbloquear espiar y empujon.");
+        iprintf("\x1b[10;2Hdesbloquear espiar y agua.");
         iprintf("\x1b[13;2HGratis. Ganas +%d monedas.", SHOTS[0].reward);
         break;
     case 1:
-        iprintf("\x1b[9;2HTrucos al segundo trago, pero");
-        iprintf("\x1b[10;2Hte tumban en solo dos.");
+        iprintf("\x1b[9;2HTragos de hasta 5: la partida");
+        iprintf("\x1b[10;2Hse decide en pocos turnos.");
         iprintf("\x1b[13;2HCuesta %d. Ganas +%d monedas.", SHOTS[1].price, SHOTS[1].reward);
         break;
     default:
-        iprintf("\x1b[9;2HTrucos con un solo trago.");
-        iprintf("\x1b[10;2HEl siguiente ya te tumba.");
+        iprintf("\x1b[9;2HTragos de 2 a 6. Un mal vaso");
+        iprintf("\x1b[10;2Hy caes casi de golpe.");
         iprintf("\x1b[13;2HCuesta %d. Ganas +%d monedas.", SHOTS[2].price, SHOTS[2].reward);
         break;
     }
@@ -828,18 +887,13 @@ static int menu_screen(void) {
             static const char hb[4] = { '|', '/', '-', '\\' };
             consoleSelect(&bottom);
             touchPosition tt; touchRead(&tt);
-            iprintf("\x1b[23;0Hteclas:%04X %c t:%3d,%3d ", (unsigned)keysHeld(), hb[(anim_t >> 3) & 3], tt.px, tt.py);
+            iprintf("\x1b[22;0Hteclas:%04X %c t:%3d,%3d  ", (unsigned)keysHeld(), hb[(anim_t >> 3) & 3], tt.px, tt.py);
+            iprintf("\x1b[23;0Hreloj ARM7: %02d seg  ", (int)(time(NULL) % 60));
         }
         int act = -1;
         if (k & KEY_LEFT)  { sel = (sel + 3) % 4; dirty = 1; }
         if (k & KEY_RIGHT) { sel = (sel + 1) % 4; dirty = 1; }
         if (k & KEY_A) act = sel;
-        if (k & KEY_SELECT) {
-            consoleSelect(&bottom);
-            if (audio_on) audio_disable();
-            else { iprintf("\x1b[15;4HEncendiendo audio..."); audio_enable(); }
-            redo = 1;
-        }
         touchPosition t;
         if (touch_pressed(&t)) {
             int b = hit_button(t.px, t.py);
@@ -877,7 +931,7 @@ static void draw_vbutton(int y, int h, int state) {
 }
 
 static void ask_draw(const char **opts, int n, int sel) {
-    audio_update(); swiWaitForVBlank();
+    swiWaitForVBlank();
     for (int i = 0; i < n; i++) draw_vbutton(4 + i * 38, 34, i == sel ? 2 : 0);
     consoleSelect(&bottom);
     consoleClear();
@@ -909,14 +963,14 @@ static int ask(const char **opts, int n) {
 
 static void shot_line(void) {
     switch (shot_type) {
-    case 0: say("FEMME SOULE", "Chupitos suaves, como los de una novata. Cada trago sube uno."); break;
-    case 1: say("FEMME SOULE", "Chupitos fuertes! Cada trago sube tres. Para los dos, cielo."); break;
-    default: say("FEMME SOULE", "Brutales. Cada trago sube CINCO. Esto se acaba rapido..."); break;
+    case 0: say("FEMME SOULE", "Chupitos suaves, como los de una novata. Entre uno y tres por vaso."); break;
+    case 1: say("FEMME SOULE", "Chupitos fuertes! Hasta cinco por vaso. Para los dos, cielo."); break;
+    default: say("FEMME SOULE", "Brutales. Hasta SEIS por vaso. Esto se acaba rapido..."); break;
     }
 }
 
 static const char *DUEL_LINE[4][3] = {
-    { "Primera ronda, Darling. Seis vasos, uno maldito. Tu alma es la apuesta.",
+    { "Primera ronda, Darling. Tres vasos, tres tragos distintos. Tu alma es la apuesta.",
       "Vas bien, cielo. Pero la noche es larga y el ron, mas.",
       "Ultima ronda del primer piso. Brindemos por tu mala suerte." },
     { "Segundo piso. Aqui las bebidas cobran intereses.",
@@ -934,23 +988,22 @@ static void level_intro(int lvl) {
     switch (lvl) {
     case 1:
         face(E_NEUTRAL);
-        say("", "Arte del personaje: Cute Maid Portrait, de Jupiter's Daughter (edit.).");
         say("", "Pandemonium. El bar del Infierno. Huele a azufre y a ron barato.");
-        face(E_HAPPY);
-        say("FEMME SOULE", "Bienvenido, Darling. Soy Femme Soule. Seis vasos. Uno esta maldito.");
+        face(E_OFFER);
+        say("FEMME SOULE", "Bienvenido, Darling. Soy Femme Soule. Tres vasos, tres bebidas. Tu eliges uno, yo otro.");
         face(E_NEUTRAL);
-        say("FEMME SOULE", "Quien beba el maldito, pierde el alma. Quien se desmaye, tambien.");
+        say("FEMME SOULE", "Quien llegue antes a su limite, vomita y pierde el alma.");
         say("TU", "(Solo tengo que sobrevivir cuatro pisos... tres duelos en cada uno.)");
         say("", "Tienes 3 velas. Si pierdes, una vela te deja volver. Sin velas, no hay vuelta.");
         break;
     case 2:
-        face(E_BLUSH);
+        face(E_FLIRT);
         say("", "Piso dos. Los cuadros del pasillo te siguen con la mirada.");
         say("FEMME SOULE", "(tarareando) Puerta, copa, llave... asi me gustan: en orden, Darling.");
         break;
     case 3:
-        face(E_NEUTRAL);
-        say("", "Piso tres. La musica baja. Femme Soule ya no sonrie tanto.");
+        face(E_BORED);
+        say("", "Piso tres. El silencio pesa. Femme Soule ya no sonrie tanto.");
         say("FEMME SOULE", "Nadie se va de mi bar, Darling. Nadie.");
         break;
     default:
@@ -967,7 +1020,6 @@ static void level_intro(int lvl) {
 static int duel(void) {
     for (;;) {
         new_round();
-        music_play(MUS_PARTIDA);
         scr_mode = 0;
         sub_redraw_bg();
         dirty = 1;
@@ -977,12 +1029,13 @@ static int duel(void) {
             say("FEMME SOULE", DUEL_LINE[run.lvl - 1][run.duel - 1]);
         }
         int r = R_CONTINUE;
-        while (r == R_CONTINUE) {
-            r = player_turn();
-            if (r != R_CONTINUE) break;
-            r = demon_turn();
-        }
+        while (r == R_CONTINUE) r = player_turn();
         if (r == R_SELF_POLL) return EN_SELF_POLL;
+        if (r == R_DRAW) {
+            face(E_CONFUSED);
+            say("FEMME SOULE", "Los dos a la vez? Empate, Darling. Otra vez desde cero.");
+            continue;
+        }
 
         if (r == R_SHE_DIES || r == R_SHE_PASSES_OUT) {
             int gain = SHOTS[shot_type].reward;
@@ -994,7 +1047,7 @@ static int duel(void) {
                 say("", b);
             } else {
                 if (r == R_SHE_DIES) {
-                    face(E_SAD);
+                    face(E_SHOCK);
                     say("FEMME SOULE", "!Cof...! Imposible... en mi propia casa...");
                 } else {
                     face(E_CONFUSED);
@@ -1039,7 +1092,7 @@ static int duel(void) {
         char b[48];
         siprintf(b, "Una vela se apaga. Te quedan %d.", run.candles);
         say("", b);
-        face(E_HAPPY);
+        face(E_OFFER);
         say("FEMME SOULE", "Otra vez, Darling. Siempre vuelves.");
     }
 }
@@ -1149,7 +1202,6 @@ static int finale_choice(void) {
 }
 
 static void ending(int id) {
-    music_play(MUS_BAR);
     switch (id) {
     case EN_PERDITION:
         face(E_HAPPY);
@@ -1158,12 +1210,12 @@ static void ending(int id) {
         break;
     case EN_DARLING_DIED:
         say("", "Tu pie resbala. El escalon se acaba antes de lo que creias.");
-        face(E_SAD);
+        face(E_SHOCK);
         say("FEMME SOULE", "...Darling? Darling, levantate. Esto no era parte del juego.");
         break;
     case EN_SELF_POLL:
         say("", "Tu limite es cero. Ya no cabe ni una gota de ti mismo.");
-        face(E_CONFUSED);
+        face(E_BORED);
         say("FEMME SOULE", "Que desperdicio... te destruiste tu solito.");
         break;
     case EN_COCYTUS:
@@ -1178,8 +1230,9 @@ static void ending(int id) {
         break;
     case EN_PANDORA:
         say("", "Los cuadros se alinean. Femme Soule aparece en cada uno, sonriendo distinto.");
+        face(E_VOID);
         say("", "La caja se abre. Lo que sale no tiene nombre.");
-        face(E_BLUSH);
+        face(E_MANIC);
         say("FEMME SOULE", "No debiste mirar, Darling... pero me encanta que lo hicieras.");
         break;
     case EN_LUSSURIA:
@@ -1210,7 +1263,7 @@ static void ending(int id) {
         break;
     default: // EN_TOAST
         say("", "Noventa y nueve duelos despues, el bar sigue en pie. Y tu tambien.");
-        face(E_BLUSH);
+        face(E_EXCITED);
         say("FEMME SOULE", "Gracias por existir, Darling. De verdad.");
         face(E_HAPPY);
         say("FEMME SOULE", "Brindo por el infierno... y por ti.");
@@ -1237,7 +1290,6 @@ static void campaign(void) {
     start_run();
     int fin = -1;
     for (run.lvl = 1; run.lvl <= 4 && fin < 0; run.lvl++) {
-        music_play(MUS_BAR);
         if (!shop_screen()) {
             if (run.lvl == 1) return;   // volvio al menu
             shot_type = 0;
@@ -1260,7 +1312,6 @@ static void secret_run(void) {
     pact_ok = 0;
     int won = 0;
     while (won < 99) {
-        music_play(MUS_BAR);
         if (won % 11 == 0) {
             if (!shop_screen()) {
                 if (won == 0) break;
@@ -1331,6 +1382,7 @@ int main(void) {
     videoSetMode(MODE_5_2D);
     videoSetModeSub(MODE_5_2D);
     vramSetBankA(VRAM_A_MAIN_BG);
+    vramSetBankB(VRAM_B_MAIN_SPRITE);
     vramSetBankC(VRAM_C_SUB_BG);
     vramSetBankD(VRAM_D_SUB_SPRITE);
     consoleInit(&top,    0, BgType_Text4bpp, BgSize_T_256x256, 1, 1, true,  true);
@@ -1340,7 +1392,6 @@ int main(void) {
     load_sub_background();
     sprites_init();
 
-    music_play(MUS_BAR);   // solo apunta la cancion; el audio arranca apagado (SELECT en el menu)
     fat_ok = fatInitDefault();
     load_save();
     srand(time(NULL));
@@ -1350,7 +1401,6 @@ int main(void) {
         int m = menu_screen();
         if (m == 3) secret_run();
         else        campaign();
-        music_play(MUS_BAR);
     }
     return 0;
 }
